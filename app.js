@@ -14,6 +14,23 @@ let isHost = true;
 let wakeLock = null;
 let pendingConn = null;
 
+// WebRTC ICE Server Config (STUN + optional TURN for strict 4G/5G networks)
+const peerConfig = {
+  debug: 1,
+  config: {
+    iceServers: [
+      { urls: "stun:stun.l.google.com:19302" },
+      // Uncomment and add your free TURN credentials here (e.g., Metered.ca or Cloudflare Calls)
+      // for reliable Mobile Data <-> Mobile Data connections:
+      // {
+      //   urls: "turn:your-turn-server:3478",
+      //   username: "YOUR_USERNAME",
+      //   credential: "YOUR_PASSWORD",
+      // },
+    ],
+  },
+};
+
 // Incoming file buffers
 const incomingFiles = {};
 
@@ -207,7 +224,7 @@ async function initSession() {
 function setupHost() {
   if (peer) peer.destroy();
   setStatus("Waiting for scan...", "waiting");
-  peer = new Peer(roomId, { debug: 1 });
+  peer = new Peer(roomId, peerConfig);
 
   peer.on("open", () => {
     setStatus("Ready — Scan QR", "waiting");
@@ -250,7 +267,7 @@ function setupJoiner() {
   if (peer) peer.destroy();
   pairCard.classList.add("hidden");
   setStatus("Connecting...", "waiting");
-  peer = new Peer({ debug: 1 });
+  peer = new Peer(peerConfig);
 
   peer.on("open", () => {
     conn = peer.connect(roomId, {
@@ -436,14 +453,16 @@ dropZone.addEventListener("drop", (e) => {
 });
 
 // =========================================
-// Live Video File Streaming (with iOS Fallback)
+// Live Video File Streaming (with iOS Fallback) & Screen Sharing
 // =========================================
 streamFileInput.addEventListener("change", (e) => {
   const file = e.target.files[0];
   if (!file || !conn || !conn.open) return;
 
   const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent);
-  const canCapture = typeof localVideo.captureStream === "function" || typeof localVideo.mozCaptureStream === "function";
+  const canCapture =
+    typeof localVideo.captureStream === "function" ||
+    typeof localVideo.mozCaptureStream === "function";
 
   // iOS Safari frequently blocks or sends empty tracks with video.captureStream()
   if (isIOS || !canCapture) {
