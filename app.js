@@ -1,6 +1,6 @@
 // =========================================
 // PeerDrop — Secure Multi-Device WebRTC Drop & Sync App
-// Raw Binary AES-256-GCM Chunks + bufferedamountlow + Hybrid RAM/Disk
+// Raw Binary AES-256-GCM Chunks + bufferedamountlow + Hybrid RAM/Disk + In-App QR Scanner
 // =========================================
 
 const CHUNK_SIZE = 128 * 1024;                  // 128 KB binary chunks (fast & safe cross-browser)
@@ -20,6 +20,7 @@ let keyBase64 = null;
 let isHost = true;
 let wakeLock = null;
 let pendingConn = null;
+let html5QrScanner = null;
 
 // WebRTC ICE Server Config (STUN + optional TURN for strict 4G/5G networks)
 const peerConfig = {
@@ -49,6 +50,9 @@ const incomingFiles = {};
 // DOM References
 const statusDot = document.getElementById("statusDot");
 const statusText = document.getElementById("statusText");
+const scanQrBtn = document.getElementById("scanQrBtn");
+const scannerModal = document.getElementById("scannerModal");
+const closeScannerBtn = document.getElementById("closeScannerBtn");
 const disconnectBtn = document.getElementById("disconnectBtn");
 const clientsCard = document.getElementById("clientsCard");
 const clientsCount = document.getElementById("clientsCount");
@@ -86,6 +90,58 @@ const emptyState = document.getElementById("emptyState");
 const clearFeedBtn = document.getElementById("clearFeedBtn");
 const themeBtn = document.getElementById("themeBtn");
 const wakeLockBtn = document.getElementById("wakeLockBtn");
+
+// =========================================
+// In-App QR Code Scanner
+// =========================================
+async function openQrScanner() {
+  if (typeof Html5Qrcode === "undefined") {
+    alert("QR scanner library failed to load. Check your internet connection.");
+    return;
+  }
+  scannerModal.classList.remove("hidden");
+  html5QrScanner = new Html5Qrcode("qrReader");
+  try {
+    await html5QrScanner.start(
+      { facingMode: "environment" },
+      { fps: 10, qrbox: { width: 240, height: 240 } },
+      async (decodedText) => {
+        const idx = decodedText.indexOf("#room=");
+        if (idx !== -1) {
+          await closeQrScanner();
+          location.hash = decodedText.slice(idx);
+          location.reload();
+        }
+      },
+      () => {}
+    );
+  } catch (err) {
+    console.warn("Camera error:", err);
+    alert("Could not access camera. Please allow camera permission and try again.");
+    await closeQrScanner();
+  }
+}
+
+async function closeQrScanner() {
+  scannerModal.classList.add("hidden");
+  if (html5QrScanner) {
+    try {
+      if (html5QrScanner.isScanning) {
+        await html5QrScanner.stop();
+      }
+      html5QrScanner.clear();
+    } catch (e) {
+      console.warn("Scanner stop error:", e);
+    }
+    html5QrScanner = null;
+  }
+}
+
+scanQrBtn.addEventListener("click", openQrScanner);
+closeScannerBtn.addEventListener("click", closeQrScanner);
+scannerModal.addEventListener("click", (e) => {
+  if (e.target === scannerModal) closeQrScanner();
+});
 
 // =========================================
 // Helpers: Status, Device Icons, Clients Card, Theme, Wake Lock
@@ -197,7 +253,6 @@ function waitForBuffer(c) {
       resolve();
     };
     dc.addEventListener("bufferedamountlow", onLow);
-    // Safety fallback in case the connection closes while waiting
     c.once("close", onLow);
   });
 }
@@ -332,7 +387,6 @@ async function sendEncryptedJSON(obj) {
 }
 
 async function sendEncryptedBinaryChunk(id, chunkBuffer) {
-  // Binary chunk layout: [1 byte idLen] [id UTF-8 bytes] [raw chunk bytes]
   const idBytes = new TextEncoder().encode(id);
   const combined = new Uint8Array(1 + idBytes.byteLength + chunkBuffer.byteLength);
   combined[0] = idBytes.byteLength;
@@ -472,6 +526,8 @@ function bindConnection(c) {
     } else {
       setStatus("Connected (E2E Encrypted)", "online");
       pairCard.classList.add("hidden");
+      // Request latest connected devices list from host in case broadcast arrived early
+      await sendEncryptedJSON({ type: "request-roster" });
     }
     disconnectBtn.classList.remove("hidden");
     addSystemNotice(`Connected securely with ${c.metadata?.device || "peer"}.`);
@@ -550,6 +606,8 @@ manualJoinBtn.addEventListener("click", () => {
 async function handleIncomingMessage(msg) {
   if (msg.type === "system") {
     addSystemNotice(msg.text);
+  } else if (msg.type === "request-roster" && isHost) {
+    await broadcastRoster();
   } else if (msg.type === "clients-update") {
     renderClientsList(msg.clients || []);
   } else if (msg.type === "text") {
@@ -631,7 +689,6 @@ async function handleIncomingBinaryChunk(plainBuffer) {
   if (entry.mode === "disk" && entry.writer) {
     await entry.writer.write(chunkBytes);
   } else {
-    // Copy slice so underlying decrypted buffer can be GC'd cleanly
     entry.chunks.push(new Uint8Array(chunkBytes));
   }
 
@@ -687,7 +744,6 @@ async function sendFiles(files) {
       streamToDisk,
     });
 
-    // Stream 128 KB binary slices directly from disk with native bufferedamountlow backpressure
     let offset = 0;
     while (offset < file.size) {
       const activeConns = isHost ? hostConns.filter((c) => c.open) : [conn];

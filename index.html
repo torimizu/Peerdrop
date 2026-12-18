@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>PeerDrop — Secure P2P Sync</title>
-  <link rel="stylesheet" href="style.css" />
+  <link rel="stylesheet" href="style.css?v=4" />
   <!-- iOS / iPadOS Home Screen Icon -->
   <link rel="apple-touch-icon" sizes="192x192" href="icon-192.png" />
   <link rel="apple-touch-icon" sizes="512x512" href="icon-512.png" />
@@ -16,8 +16,10 @@
   <meta name="apple-mobile-web-app-title" content="PeerDrop" />
   <!-- PeerJS for WebRTC Signaling -->
   <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
-  <!-- QRCode.js for instant mobile pairing -->
+  <!-- QRCode.js for generating pairing QR codes -->
   <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+  <!-- html5-qrcode for built-in in-app QR scanner -->
+  <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
   <!-- StreamSaver.js for cross-platform direct-to-disk streaming (iOS, Android, PC) -->
   <script src="https://cdn.jsdelivr.net/npm/streamsaver@2.0.6/StreamSaver.min.js"></script>
 </head>
@@ -30,11 +32,26 @@
         <span class="badge" id="statusText">Initializing...</span>
       </div>
       <div class="header-actions">
+        <button id="scanQrBtn" class="icon-btn" title="Scan QR to Join">📷 Scan QR</button>
         <button id="disconnectBtn" class="icon-btn hidden" title="Disconnect">🔌 Disconnect</button>
         <button id="wakeLockBtn" class="icon-btn" title="Keep Screen Awake">⚡ Wake Off</button>
         <button id="themeBtn" class="icon-btn" title="Toggle Theme">☀️</button>
       </div>
     </header>
+
+    <!-- In-App QR Scanner Modal -->
+    <div id="scannerModal" class="modal-backdrop hidden">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h3>Scan Room QR Code</h3>
+          <button id="closeScannerBtn" class="btn danger small">Close</button>
+        </div>
+        <div id="qrReader" class="qr-reader"></div>
+        <p class="small muted" style="margin: 10px 0 0; text-align: center;">
+          Point your camera at another device's PeerDrop QR code to join instantly.
+        </p>
+      </div>
+    </div>
 
     <!-- Approval Banner (Host only) -->
     <div id="approvalBanner" class="banner hidden">
@@ -62,7 +79,7 @@
       <div class="pair-info">
         <h2>Connect Your Devices</h2>
         <p class="muted">
-          Scan this QR code with your iPhone, iPad, or Android camera—or open the link on another device.
+          Scan this QR code with your iPhone, iPad, or Android camera—or tap <strong>Scan QR</strong> at the top of the app.
           All data is encrypted end-to-end with <strong>AES-256-GCM</strong>.
         </p>
         <div class="link-row">
@@ -143,6 +160,6 @@
     </main>
   </div>
 
-  <script src="app.js"></script>
+  <script src="app.js?v=4"></script>
 </body>
 </html>
