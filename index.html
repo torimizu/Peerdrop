@@ -9,6 +9,8 @@
   <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
   <!-- QRCode.js for instant mobile pairing -->
   <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+  <!-- StreamSaver.js for cross-platform direct-to-disk streaming (iOS, Android, PC) -->
+  <script src="https://cdn.jsdelivr.net/npm/streamsaver@2.0.6/StreamSaver.min.js"></script>
 </head>
 <body>
   <div class="app">
@@ -96,8 +98,15 @@
           </div>
           <button id="sendTextBtn" class="btn primary">Send</button>
         </div>
+        <div class="transfer-mode-row">
+          <label class="mode-toggle small muted">
+            <input type="checkbox" id="directDiskToggle" checked />
+            <span>Auto write large files (&gt;100 MB) straight to disk</span>
+          </label>
+          <span class="small muted">Smaller files stay in RAM for instant inline preview.</span>
+        </div>
         <div id="dropZone" class="drop-zone">
-          Drop files here to transfer directly over WebRTC (videos play inline!)
+          Drop files here to transfer directly over WebRTC (under 100 MB plays inline; large files stream to disk!)
         </div>
       </section>
 

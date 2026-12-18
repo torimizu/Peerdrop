@@ -1,8 +1,11 @@
 // =========================================
 // PeerDrop — Secure Multi-Device WebRTC Drop & Sync App
+// Hybrid Mode: RAM Preview (<100 MB) + Direct-to-Disk (>100 MB)
 // =========================================
 
-const CHUNK_SIZE = 64 * 1024; // 64 KB chunks for safe cross-browser transfer
+const CHUNK_SIZE = 64 * 1024;             // 64 KB chunks
+const LARGE_FILE_THRESHOLD = 100 * 1024 * 1024; // 100 MB threshold for auto disk streaming
+
 let peer = null;
 let conn = null;            // Used by joiners (Android / iPhone / iPad)
 let hostConns = [];         // Used by host (PC) to hold ALL connected devices
@@ -37,7 +40,7 @@ const peerConfig = {
   },
 };
 
-// Incoming file buffers
+// Incoming file buffers / disk writers
 const incomingFiles = {};
 
 // DOM References
@@ -63,6 +66,7 @@ const pasteSendBtn = document.getElementById("pasteSendBtn");
 const fileInput = document.getElementById("fileInput");
 const streamFileInput = document.getElementById("streamFileInput");
 const shareScreenBtn = document.getElementById("shareScreenBtn");
+const directDiskToggle = document.getElementById("directDiskToggle");
 const dropZone = document.getElementById("dropZone");
 
 const streamSection = document.getElementById("streamSection");
@@ -100,7 +104,8 @@ function getDeviceLabel() {
 function formatBytes(bytes) {
   if (bytes < 1024) return bytes + " B";
   if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + " KB";
-  return (bytes / (1024 * 1024)).toFixed(2) + " MB";
+  if (bytes < 1024 * 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(2) + " MB";
+  return (bytes / (1024 * 1024 * 1024)).toFixed(2) + " GB";
 }
 
 function hasActiveConnection() {
@@ -114,6 +119,12 @@ function getPrimaryPeerId() {
     return active ? active.peer : null;
   }
   return conn && conn.open ? conn.peer : null;
+}
+
+async function waitForBuffer(dc, maxBuffered = 1024 * 1024) {
+  while (dc && dc.open && dc.dataChannel && dc.dataChannel.bufferedAmount > maxBuffered) {
+    await new Promise((r) => setTimeout(r, 20));
+  }
 }
 
 themeBtn.addEventListener("click", () => {
@@ -370,7 +381,7 @@ function bindConnection(c) {
     try {
       const decryptedBuf = await decryptBytes(encryptedPayload);
       const msg = JSON.parse(new TextDecoder().decode(decryptedBuf));
-      handleIncomingMessage(msg);
+      await handleIncomingMessage(msg);
     } catch (e) {
       console.error("Decryption failed:", e);
     }
@@ -419,7 +430,7 @@ manualJoinBtn.addEventListener("click", () => {
 });
 
 // =========================================
-// Messaging, Clipboard & Chunked File Transfer
+// Messaging, Clipboard & Hybrid File Transfer (RAM vs Direct-to-Disk)
 // =========================================
 async function handleIncomingMessage(msg) {
   if (msg.type === "system") {
@@ -427,29 +438,79 @@ async function handleIncomingMessage(msg) {
   } else if (msg.type === "text") {
     addTextCard(msg.text, "received");
   } else if (msg.type === "file-start") {
-    const progressEl = addFileProgressCard(msg.id, msg.name, msg.size, "received");
-    incomingFiles[msg.id] = {
-      name: msg.name,
-      mime: msg.mime || "application/octet-stream",
-      size: msg.size,
-      chunks: [],
-      received: 0,
-      card: progressEl.card,
-      fill: progressEl.fill,
-    };
+    const useDisk = Boolean(msg.streamToDisk) && typeof window.streamSaver !== "undefined";
+    const progressEl = addFileProgressCard(
+      msg.id,
+      msg.name,
+      msg.size,
+      "received",
+      useDisk ? "disk" : "ram"
+    );
+
+    if (useDisk) {
+      try {
+        const fileStream = window.streamSaver.createWriteStream(msg.name, { size: msg.size });
+        const writer = fileStream.getWriter();
+        incomingFiles[msg.id] = {
+          mode: "disk",
+          name: msg.name,
+          mime: msg.mime || "application/octet-stream",
+          size: msg.size,
+          writer,
+          received: 0,
+          card: progressEl.card,
+          fill: progressEl.fill,
+        };
+      } catch (err) {
+        console.warn("StreamSaver failed, falling back to RAM:", err);
+        incomingFiles[msg.id] = {
+          mode: "ram",
+          name: msg.name,
+          mime: msg.mime || "application/octet-stream",
+          size: msg.size,
+          chunks: [],
+          received: 0,
+          card: progressEl.card,
+          fill: progressEl.fill,
+        };
+      }
+    } else {
+      incomingFiles[msg.id] = {
+        mode: "ram",
+        name: msg.name,
+        mime: msg.mime || "application/octet-stream",
+        size: msg.size,
+        chunks: [],
+        received: 0,
+        card: progressEl.card,
+        fill: progressEl.fill,
+      };
+    }
   } else if (msg.type === "file-chunk") {
     const entry = incomingFiles[msg.id];
     if (!entry) return;
     const chunkBytes = base64ToBytes(msg.data);
-    entry.chunks.push(chunkBytes);
     entry.received += chunkBytes.byteLength;
+
+    if (entry.mode === "disk" && entry.writer) {
+      await entry.writer.write(chunkBytes);
+    } else {
+      entry.chunks.push(chunkBytes);
+    }
+
     const pct = Math.min(100, Math.round((entry.received / entry.size) * 100));
     entry.fill.style.width = pct + "%";
   } else if (msg.type === "file-end") {
     const entry = incomingFiles[msg.id];
     if (!entry) return;
-    const blob = new Blob(entry.chunks, { type: entry.mime });
-    finalizeFileCard(entry.card, entry.name, entry.mime, entry.size, blob, "received");
+
+    if (entry.mode === "disk" && entry.writer) {
+      await entry.writer.close();
+      finalizeDiskFileCard(entry.card, entry.name, entry.size, "received");
+    } else {
+      const blob = new Blob(entry.chunks, { type: entry.mime });
+      finalizeFileCard(entry.card, entry.name, entry.mime, entry.size, blob, "received");
+    }
     delete incomingFiles[msg.id];
   }
 }
@@ -481,8 +542,17 @@ async function sendFiles(files) {
       alert("Connect a device first before sending files.");
       return;
     }
+
+    const streamToDisk =
+      directDiskToggle.checked && file.size > LARGE_FILE_THRESHOLD;
     const id = "f-" + Math.random().toString(36).slice(2, 9);
-    const { card, fill } = addFileProgressCard(id, file.name, file.size, "sent");
+    const { card, fill } = addFileProgressCard(
+      id,
+      file.name,
+      file.size,
+      "sent",
+      streamToDisk ? "disk" : "ram"
+    );
 
     await sendEncrypted({
       type: "file-start",
@@ -490,24 +560,38 @@ async function sendFiles(files) {
       name: file.name,
       mime: file.type,
       size: file.size,
+      streamToDisk,
     });
 
-    const buffer = await file.arrayBuffer();
+    // Always read one 64 KB slice at a time from disk (zero full-file RAM buffering on sender)
     let offset = 0;
-    while (offset < buffer.byteLength) {
-      const slice = buffer.slice(offset, offset + CHUNK_SIZE);
+    while (offset < file.size) {
+      const activeConns = isHost ? hostConns.filter((c) => c.open) : [conn];
+      for (const c of activeConns) {
+        await waitForBuffer(c);
+      }
+
+      const slice = file.slice(offset, offset + CHUNK_SIZE);
+      const chunkBuf = await slice.arrayBuffer();
+
       await sendEncrypted({
         type: "file-chunk",
         id,
-        data: bytesToBase64(slice),
+        data: bytesToBase64(chunkBuf),
       });
-      offset += slice.byteLength;
-      const pct = Math.min(100, Math.round((offset / buffer.byteLength) * 100));
+
+      offset += chunkBuf.byteLength;
+      const pct = Math.min(100, Math.round((offset / file.size) * 100));
       fill.style.width = pct + "%";
     }
 
     await sendEncrypted({ type: "file-end", id });
-    finalizeFileCard(card, file.name, file.type, file.size, file, "sent");
+
+    if (streamToDisk) {
+      finalizeDiskFileCard(card, file.name, file.size, "sent");
+    } else {
+      finalizeFileCard(card, file.name, file.type, file.size, file, "sent");
+    }
   }
 }
 
@@ -548,7 +632,7 @@ streamFileInput.addEventListener("change", (e) => {
 
   // iOS Safari frequently blocks or sends empty tracks with video.captureStream()
   if (isIOS || !canCapture) {
-    addSystemNotice("iOS Safari doesn't support live file streaming—sending for instant inline playback instead.");
+    addSystemNotice("iOS Safari doesn't support live file streaming—sending file instead.");
     sendFiles([file]);
     e.target.value = "";
     return;
@@ -690,13 +774,14 @@ function addTextCard(text, direction) {
   feed.prepend(item);
 }
 
-function addFileProgressCard(id, name, size, direction) {
+function addFileProgressCard(id, name, size, direction, mode = "ram") {
   hideEmpty();
   const item = document.createElement("div");
   item.className = `item ${direction}`;
+  const modeLabel = mode === "disk" ? " • Disk Stream" : " • In RAM";
   item.innerHTML = `
     <div class="item-meta">
-      <span>${direction === "sent" ? "Sending" : "Receiving"} file</span>
+      <span>${direction === "sent" ? "Sending" : "Receiving"} file${modeLabel}</span>
       <span>${formatBytes(size)}</span>
     </div>
     <div class="item-text"><strong>${escapeHtml(name)}</strong></div>
@@ -721,7 +806,7 @@ function finalizeFileCard(card, name, mime, size, blob, direction) {
 
   card.innerHTML = `
     <div class="item-meta">
-      <span>${direction === "sent" ? "Sent" : "Received"} • ${formatBytes(size)}</span>
+      <span>${direction === "sent" ? "Sent" : "Received"} • ${formatBytes(size)} (In RAM)</span>
       <span>${time}</span>
     </div>
     <div class="item-text"><strong>${escapeHtml(name)}</strong></div>
@@ -729,6 +814,21 @@ function finalizeFileCard(card, name, mime, size, blob, direction) {
     <div class="item-actions">
       <a class="btn primary small" href="${url}" download="${escapeHtml(name)}">Download</a>
     </div>
+  `;
+}
+
+function finalizeDiskFileCard(card, name, size, direction) {
+  const time = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  const note = direction === "sent"
+    ? "Streamed directly from disk (zero full-file RAM used)."
+    : "Saved directly to your device's Downloads folder (zero full-file RAM used).";
+  card.innerHTML = `
+    <div class="item-meta">
+      <span>${direction === "sent" ? "Sent" : "Received"} • ${formatBytes(size)} (Disk Stream)</span>
+      <span>${time}</span>
+    </div>
+    <div class="item-text"><strong>${escapeHtml(name)}</strong></div>
+    <div class="small muted">${note}</div>
   `;
 }
 
