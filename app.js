@@ -1,10 +1,11 @@
 // =========================================
-// PeerDrop — Secure WebRTC Drop & Sync App
+// PeerDrop — Secure Multi-Device WebRTC Drop & Sync App
 // =========================================
 
 const CHUNK_SIZE = 64 * 1024; // 64 KB chunks for safe cross-browser transfer
 let peer = null;
-let conn = null;
+let conn = null;            // Used by joiners (Android / iPhone / iPad)
+let hostConns = [];         // Used by host (PC) to hold ALL connected devices
 let currentCall = null;
 let localStream = null;
 let cryptoKey = null;
@@ -20,10 +21,15 @@ const peerConfig = {
   config: {
     iceServers: [
       { urls: "stun:stun.l.google.com:19302" },
-      // Uncomment and add your free TURN credentials here (e.g., Metered.ca or Cloudflare Calls)
+      // Uncomment and add your free TURN credentials here (e.g., Metered.ca or ExpressTURN)
       // for reliable Mobile Data <-> Mobile Data connections:
       // {
-      //   urls: "turn:your-turn-server:3478",
+      //   urls: "turn:a.relay.metered.ca:80",
+      //   username: "YOUR_USERNAME",
+      //   credential: "YOUR_PASSWORD",
+      // },
+      // {
+      //   urls: "turn:a.relay.metered.ca:443?transport=tcp",
       //   username: "YOUR_USERNAME",
       //   credential: "YOUR_PASSWORD",
       // },
@@ -37,6 +43,7 @@ const incomingFiles = {};
 // DOM References
 const statusDot = document.getElementById("statusDot");
 const statusText = document.getElementById("statusText");
+const disconnectBtn = document.getElementById("disconnectBtn");
 const shareUrlInput = document.getElementById("shareUrlInput");
 const copyUrlBtn = document.getElementById("copyUrlBtn");
 const newRoomBtn = document.getElementById("newRoomBtn");
@@ -96,6 +103,19 @@ function formatBytes(bytes) {
   return (bytes / (1024 * 1024)).toFixed(2) + " MB";
 }
 
+function hasActiveConnection() {
+  if (isHost) return hostConns.some((c) => c.open);
+  return Boolean(conn && conn.open);
+}
+
+function getPrimaryPeerId() {
+  if (isHost) {
+    const active = hostConns.find((c) => c.open);
+    return active ? active.peer : null;
+  }
+  return conn && conn.open ? conn.peer : null;
+}
+
 themeBtn.addEventListener("click", () => {
   const html = document.documentElement;
   const next = html.getAttribute("data-theme") === "dark" ? "light" : "dark";
@@ -123,6 +143,21 @@ wakeLockBtn.addEventListener("click", async () => {
   } catch (err) {
     console.warn("Wake Lock error:", err);
   }
+});
+
+disconnectBtn.addEventListener("click", () => {
+  stopActiveStream();
+  if (isHost) {
+    hostConns.forEach((c) => c.close());
+    hostConns = [];
+    setStatus("Waiting for scan...", "waiting");
+  } else if (conn) {
+    conn.close();
+    conn = null;
+    setStatus("Disconnected", "error");
+    pairCard.classList.remove("hidden");
+  }
+  disconnectBtn.classList.add("hidden");
 });
 
 // =========================================
@@ -167,15 +202,34 @@ async function decryptBytes(payload) {
   return crypto.subtle.decrypt({ name: "AES-GCM", iv }, cryptoKey, data);
 }
 
-async function sendEncrypted(obj) {
-  if (!conn || !conn.open) {
-    alert("No device connected yet. Scan the QR code first.");
-    return false;
-  }
+async function sendEncryptedTo(targetConn, obj) {
+  if (!targetConn || !targetConn.open) return false;
   const encoded = new TextEncoder().encode(JSON.stringify(obj));
   const encrypted = await encryptBytes(encoded);
-  conn.send(encrypted);
+  targetConn.send(encrypted);
   return true;
+}
+
+async function sendEncrypted(obj) {
+  const encoded = new TextEncoder().encode(JSON.stringify(obj));
+  const encrypted = await encryptBytes(encoded);
+
+  if (isHost) {
+    const active = hostConns.filter((c) => c.open);
+    if (!active.length) {
+      alert("No devices connected yet. Scan the QR code first.");
+      return false;
+    }
+    active.forEach((c) => c.send(encrypted));
+    return true;
+  } else {
+    if (!conn || !conn.open) {
+      alert("Not connected to host yet.");
+      return false;
+    }
+    conn.send(encrypted);
+    return true;
+  }
 }
 
 // =========================================
@@ -251,10 +305,11 @@ function setupHost() {
 approveBtn.addEventListener("click", () => {
   if (!pendingConn) return;
   approvalBanner.classList.add("hidden");
-  conn = pendingConn;
+  const newConn = pendingConn;
   pendingConn = null;
-  bindConnection(conn);
-  sendEncrypted({ type: "system", text: `Connected to ${getDeviceLabel()}` });
+  hostConns.push(newConn);
+  bindConnection(newConn);
+  sendEncryptedTo(newConn, { type: "system", text: `Connected to ${getDeviceLabel()}` });
 });
 
 rejectBtn.addEventListener("click", () => {
@@ -291,12 +346,27 @@ function setupJoiner() {
 
 function bindConnection(c) {
   c.on("open", () => {
-    setStatus("Connected (E2E Encrypted)", "online");
-    pairCard.classList.add("hidden");
+    if (isHost) {
+      const count = hostConns.filter((x) => x.open).length;
+      setStatus(`${count} device(s) connected`, "online");
+    } else {
+      setStatus("Connected (E2E Encrypted)", "online");
+      pairCard.classList.add("hidden");
+    }
+    disconnectBtn.classList.remove("hidden");
     addSystemNotice(`Connected securely with ${c.metadata?.device || "peer"}.`);
   });
 
   c.on("data", async (encryptedPayload) => {
+    // If we are the host (PC), relay to all OTHER connected devices (e.g., Android -> iPhone)
+    if (isHost) {
+      hostConns.forEach((other) => {
+        if (other !== c && other.open) {
+          other.send(encryptedPayload);
+        }
+      });
+    }
+
     try {
       const decryptedBuf = await decryptBytes(encryptedPayload);
       const msg = JSON.parse(new TextDecoder().decode(decryptedBuf));
@@ -307,9 +377,20 @@ function bindConnection(c) {
   });
 
   c.on("close", () => {
-    setStatus("Disconnected", "error");
-    pairCard.classList.remove("hidden");
-    addSystemNotice("Peer disconnected.");
+    if (isHost) {
+      hostConns = hostConns.filter((other) => other !== c);
+      const count = hostConns.filter((x) => x.open).length;
+      setStatus(
+        count ? `${count} device(s) connected` : "Waiting for scan...",
+        count ? "online" : "waiting"
+      );
+      if (!count) disconnectBtn.classList.add("hidden");
+    } else {
+      setStatus("Disconnected", "error");
+      pairCard.classList.remove("hidden");
+      disconnectBtn.classList.add("hidden");
+    }
+    addSystemNotice(`${c.metadata?.device || "Peer"} disconnected.`);
   });
 }
 
@@ -396,7 +477,7 @@ pasteSendBtn.addEventListener("click", async () => {
 
 async function sendFiles(files) {
   for (const file of files) {
-    if (!conn || !conn.open) {
+    if (!hasActiveConnection()) {
       alert("Connect a device first before sending files.");
       return;
     }
@@ -457,7 +538,8 @@ dropZone.addEventListener("drop", (e) => {
 // =========================================
 streamFileInput.addEventListener("change", (e) => {
   const file = e.target.files[0];
-  if (!file || !conn || !conn.open) return;
+  const targetPeerId = getPrimaryPeerId();
+  if (!file || !targetPeerId) return;
 
   const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent);
   const canCapture =
@@ -494,7 +576,7 @@ streamFileInput.addEventListener("change", (e) => {
       }
 
       localStream = stream;
-      currentCall = peer.call(conn.peer, stream);
+      currentCall = peer.call(targetPeerId, stream);
     }).catch(() => {
       alert("Tap play on the local video preview to start streaming.");
     });
@@ -504,7 +586,8 @@ streamFileInput.addEventListener("change", (e) => {
 });
 
 shareScreenBtn.addEventListener("click", async () => {
-  if (!conn || !conn.open) return alert("Connect a device first.");
+  const targetPeerId = getPrimaryPeerId();
+  if (!targetPeerId) return alert("Connect a device first.");
   if (!navigator.mediaDevices?.getDisplayMedia) {
     return alert("Screen sharing is not supported on this mobile browser.");
   }
@@ -517,7 +600,7 @@ shareScreenBtn.addEventListener("click", async () => {
     remoteVideo.classList.add("hidden");
     streamTitle.textContent = "Sharing Your Screen";
     streamSection.classList.remove("hidden");
-    currentCall = peer.call(conn.peer, stream);
+    currentCall = peer.call(targetPeerId, stream);
     stream.getVideoTracks()[0].addEventListener("ended", stopActiveStream);
   } catch (err) {
     console.warn("Screen share canceled:", err);

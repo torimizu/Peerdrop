@@ -308,7 +308,7 @@ textarea {
   flex-wrap: wrap;
 }
 
-.item media, .item video, .item img, .item audio {
+.item video, .item img, .item audio {
   max-width: 100%;
   border-radius: 10px;
   max-height: 360px;
