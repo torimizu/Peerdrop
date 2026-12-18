@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>PeerDrop — Secure P2P Sync</title>
+  <link rel="stylesheet" href="style.css" />
+  <!-- PeerJS for WebRTC Signaling -->
+  <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+  <!-- QRCode.js for instant mobile pairing -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <span class="dot" id="statusDot"></span>
+        <h1>PeerDrop</h1>
+        <span class="badge" id="statusText">Initializing...</span>
+      </div>
+      <div class="header-actions">
+        <button id="wakeLockBtn" class="icon-btn" title="Keep Screen Awake">⚡ Wake Off</button>
+        <button id="themeBtn" class="icon-btn" title="Toggle Theme">☀️</button>
+      </div>
+    </header>
+
+    <!-- Approval Banner (Host only) -->
+    <div id="approvalBanner" class="banner hidden">
+      <div>
+        <strong>Incoming Connection</strong>
+        <p id="approvalText">A device wants to connect.</p>
+      </div>
+      <div class="banner-actions">
+        <button id="approveBtn" class="btn primary small">Approve</button>
+        <button id="rejectBtn" class="btn danger small">Reject</button>
+      </div>
+    </div>
+
+    <!-- Pairing / Connection Card -->
+    <section id="pairCard" class="card pair-card">
+      <div class="pair-info">
+        <h2>Connect Your Devices</h2>
+        <p class="muted">
+          Scan this QR code with your iPhone, iPad, or Android camera—or open the link on another device.
+          All data is encrypted end-to-end with <strong>AES-256-GCM</strong>.
+        </p>
+        <div class="link-row">
+          <input type="text" id="shareUrlInput" readonly />
+          <button id="copyUrlBtn" class="btn secondary">Copy Link</button>
+          <button id="newRoomBtn" class="btn ghost">New Room</button>
+        </div>
+        <div class="manual-join">
+          <span class="muted small">Joining manually?</span>
+          <input type="text" id="manualLinkInput" placeholder="Paste invite link (#room=...&key=...)" />
+          <button id="manualJoinBtn" class="btn secondary small">Join</button>
+        </div>
+      </div>
+      <div class="qr-box">
+        <div id="qrcode"></div>
+        <span class="small muted">Key stays inside <code>#</code> (never sent to server)</span>
+      </div>
+    </section>
+
+    <!-- Live Video / Screen Stream Viewer -->
+    <section id="streamSection" class="card stream-card hidden">
+      <div class="stream-header">
+        <h3 id="streamTitle">Live Stream</h3>
+        <button id="closeStreamBtn" class="btn danger small">Stop / Close</button>
+      </div>
+      <video id="remoteVideo" playsinline controls autoplay></video>
+      <video id="localVideo" playsinline controls muted class="hidden"></video>
+    </section>
+
+    <!-- Main Workspace -->
+    <main class="workspace">
+      <!-- Composer -->
+      <section class="card composer">
+        <textarea
+          id="textInput"
+          rows="3"
+          placeholder="Type or paste text, notes, or links to send instantly..."
+        ></textarea>
+        <div class="composer-actions">
+          <div class="left-tools">
+            <button id="pasteSendBtn" class="btn ghost small">📋 Paste & Send</button>
+            <label class="btn secondary small file-label">
+              📎 Send File
+              <input type="file" id="fileInput" multiple hidden />
+            </label>
+            <label class="btn secondary small file-label">
+              🎬 Stream Video
+              <input type="file" id="streamFileInput" accept="video/*" hidden />
+            </label>
+            <button id="shareScreenBtn" class="btn secondary small">🖥️ Share Screen</button>
+          </div>
+          <button id="sendTextBtn" class="btn primary">Send</button>
+        </div>
+        <div id="dropZone" class="drop-zone">
+          Drop files here to transfer directly over WebRTC (videos play inline!)
+        </div>
+      </section>
+
+      <!-- Transfer & Clipboard Feed -->
+      <section class="card feed-card">
+        <div class="feed-header">
+          <h3>Shared Feed</h3>
+          <button id="clearFeedBtn" class="btn ghost small">Clear</button>
+        </div>
+        <div id="feed" class="feed">
+          <div class="empty-state" id="emptyState">
+            No messages or files yet. Connect a device to start syncing.
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
