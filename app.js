@@ -1,12 +1,15 @@
 // =========================================
 // PeerDrop — Secure Multi-Device WebRTC Drop & Sync App
-// Hybrid Mode: RAM Preview (<100 MB) + Direct-to-Disk (>100 MB)
+// Raw Binary AES-256-GCM Chunks + bufferedamountlow + Hybrid RAM/Disk
 // =========================================
 
-const CHUNK_SIZE = 64 * 1024;             // 64 KB chunks
+const CHUNK_SIZE = 128 * 1024;                  // 128 KB binary chunks (fast & safe cross-browser)
+const BUFFER_HIGH_WATER = 2 * 1024 * 1024;      // 2 MB high water mark
+const BUFFER_LOW_WATER = 512 * 1024;            // 512 KB low water mark for bufferedamountlow
 const LARGE_FILE_THRESHOLD = 100 * 1024 * 1024; // 100 MB threshold for auto disk streaming
 
 let peer = null;
+let myPeerId = null;
 let conn = null;            // Used by joiners (Android / iPhone / iPad)
 let hostConns = [];         // Used by host (PC) to hold ALL connected devices
 let currentCall = null;
@@ -47,6 +50,9 @@ const incomingFiles = {};
 const statusDot = document.getElementById("statusDot");
 const statusText = document.getElementById("statusText");
 const disconnectBtn = document.getElementById("disconnectBtn");
+const clientsCard = document.getElementById("clientsCard");
+const clientsCount = document.getElementById("clientsCount");
+const clientsList = document.getElementById("clientsList");
 const shareUrlInput = document.getElementById("shareUrlInput");
 const copyUrlBtn = document.getElementById("copyUrlBtn");
 const newRoomBtn = document.getElementById("newRoomBtn");
@@ -82,7 +88,7 @@ const themeBtn = document.getElementById("themeBtn");
 const wakeLockBtn = document.getElementById("wakeLockBtn");
 
 // =========================================
-// Helpers: Status, Theme, Wake Lock
+// Helpers: Status, Device Icons, Clients Card, Theme, Wake Lock
 // =========================================
 function setStatus(text, state = "waiting") {
   statusText.textContent = text;
@@ -99,6 +105,63 @@ function getDeviceLabel() {
   if (/Windows/i.test(ua)) return "Windows PC";
   if (/Macintosh/i.test(ua)) return "Mac";
   return "Browser Device";
+}
+
+function getDeviceIcon(label) {
+  if (/iPhone|Android/i.test(label)) return "📱";
+  if (/iPad/i.test(label)) return "📲";
+  if (/Windows|Mac/i.test(label)) return "💻";
+  return "🌐";
+}
+
+function renderClientsList(roster) {
+  clientsList.innerHTML = "";
+  clientsCount.textContent = roster.length;
+
+  roster.forEach((client) => {
+    const pill = document.createElement("div");
+    pill.className = "client-pill" + (client.id === myPeerId ? " is-you" : "");
+    const icon = getDeviceIcon(client.device);
+    const youTag = client.id === myPeerId ? '<span class="client-tag">You</span>' : "";
+    const hostTag = client.isHost ? '<span class="client-tag host">Host</span>' : "";
+    pill.innerHTML = `
+      <span class="client-dot"></span>
+      <span>${icon} ${escapeHtml(client.device)}</span>
+      ${youTag}
+      ${hostTag}
+    `;
+    clientsList.appendChild(pill);
+  });
+
+  if (roster.length > 0) {
+    clientsCard.classList.remove("hidden");
+  }
+}
+
+function getHostRoster() {
+  const roster = [
+    { id: myPeerId, device: getDeviceLabel(), isHost: true },
+  ];
+  hostConns.forEach((c) => {
+    if (c.open) {
+      roster.push({
+        id: c.peer,
+        device: c.metadata?.device || "Peer Device",
+        isHost: false,
+      });
+    }
+  });
+  return roster;
+}
+
+async function broadcastRoster() {
+  if (!isHost) return;
+  const roster = getHostRoster();
+  renderClientsList(roster);
+  const active = hostConns.filter((c) => c.open);
+  if (active.length) {
+    await sendEncryptedJSON({ type: "clients-update", clients: roster });
+  }
 }
 
 function formatBytes(bytes) {
@@ -121,10 +184,22 @@ function getPrimaryPeerId() {
   return conn && conn.open ? conn.peer : null;
 }
 
-async function waitForBuffer(dc, maxBuffered = 1024 * 1024) {
-  while (dc && dc.open && dc.dataChannel && dc.dataChannel.bufferedAmount > maxBuffered) {
-    await new Promise((r) => setTimeout(r, 20));
+// Fast native backpressure using bufferedamountlow event
+function waitForBuffer(c) {
+  const dc = c?.dataChannel;
+  if (!c || !c.open || !dc || dc.bufferedAmount <= BUFFER_HIGH_WATER) {
+    return Promise.resolve();
   }
+  return new Promise((resolve) => {
+    dc.bufferedAmountLowThreshold = BUFFER_LOW_WATER;
+    const onLow = () => {
+      dc.removeEventListener("bufferedamountlow", onLow);
+      resolve();
+    };
+    dc.addEventListener("bufferedamountlow", onLow);
+    // Safety fallback in case the connection closes while waiting
+    c.once("close", onLow);
+  });
 }
 
 themeBtn.addEventListener("click", () => {
@@ -162,26 +237,33 @@ disconnectBtn.addEventListener("click", () => {
     hostConns.forEach((c) => c.close());
     hostConns = [];
     setStatus("Waiting for scan...", "waiting");
+    renderClientsList(getHostRoster());
   } else if (conn) {
     conn.close();
     conn = null;
     setStatus("Disconnected", "error");
     pairCard.classList.remove("hidden");
+    clientsCard.classList.add("hidden");
   }
   disconnectBtn.classList.add("hidden");
 });
 
 // =========================================
-// End-to-End AES-256-GCM Encryption Helpers
+// End-to-End AES-256-GCM Binary Encryption
+// Packet format: [1 byte type (0=JSON, 1=FILE_CHUNK)] [12 byte IV] [ciphertext...]
+// Zero Base64 bloat!
 // =========================================
-function bytesToBase64(bytes) {
+const PACKET_JSON = 0;
+const PACKET_CHUNK = 1;
+
+function bytesToBase64Url(bytes) {
   let binary = "";
   const arr = new Uint8Array(bytes);
   for (let i = 0; i < arr.length; i++) binary += String.fromCharCode(arr[i]);
   return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
-function base64ToBytes(b64) {
+function base64UrlToBytes(b64) {
   const pad = "=".repeat((4 - (b64.length % 4)) % 4);
   const std = (b64 + pad).replace(/-/g, "+").replace(/_/g, "/");
   const binary = atob(std);
@@ -193,53 +275,77 @@ function base64ToBytes(b64) {
 async function generateKey() {
   const raw = crypto.getRandomValues(new Uint8Array(32));
   const key = await crypto.subtle.importKey("raw", raw, "AES-GCM", false, ["encrypt", "decrypt"]);
-  return { key, b64: bytesToBase64(raw) };
+  return { key, b64: bytesToBase64Url(raw) };
 }
 
 async function importKey(b64) {
-  const raw = base64ToBytes(b64);
+  const raw = base64UrlToBytes(b64);
   return crypto.subtle.importKey("raw", raw, "AES-GCM", false, ["encrypt", "decrypt"]);
 }
 
-async function encryptBytes(buffer) {
+async function packEncrypted(typeByte, plainBuffer) {
   const iv = crypto.getRandomValues(new Uint8Array(12));
-  const cipher = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, cryptoKey, buffer);
-  return { iv: bytesToBase64(iv), data: bytesToBase64(cipher) };
+  const cipher = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, cryptoKey, plainBuffer);
+  const packet = new Uint8Array(1 + 12 + cipher.byteLength);
+  packet[0] = typeByte;
+  packet.set(iv, 1);
+  packet.set(new Uint8Array(cipher), 13);
+  return packet.buffer;
 }
 
-async function decryptBytes(payload) {
-  const iv = base64ToBytes(payload.iv);
-  const data = base64ToBytes(payload.data);
-  return crypto.subtle.decrypt({ name: "AES-GCM", iv }, cryptoKey, data);
+async function unpackEncrypted(rawPacket) {
+  const bytes = rawPacket instanceof ArrayBuffer
+    ? new Uint8Array(rawPacket)
+    : new Uint8Array(rawPacket.buffer, rawPacket.byteOffset, rawPacket.byteLength);
+  const typeByte = bytes[0];
+  const iv = bytes.subarray(1, 13);
+  const cipher = bytes.subarray(13);
+  const plainBuffer = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, cryptoKey, cipher);
+  return { typeByte, plainBuffer };
 }
 
 async function sendEncryptedTo(targetConn, obj) {
   if (!targetConn || !targetConn.open) return false;
   const encoded = new TextEncoder().encode(JSON.stringify(obj));
-  const encrypted = await encryptBytes(encoded);
-  targetConn.send(encrypted);
+  const packet = await packEncrypted(PACKET_JSON, encoded);
+  targetConn.send(packet);
   return true;
 }
 
-async function sendEncrypted(obj) {
+async function sendEncryptedJSON(obj) {
   const encoded = new TextEncoder().encode(JSON.stringify(obj));
-  const encrypted = await encryptBytes(encoded);
+  const packet = await packEncrypted(PACKET_JSON, encoded);
 
   if (isHost) {
     const active = hostConns.filter((c) => c.open);
-    if (!active.length) {
-      alert("No devices connected yet. Scan the QR code first.");
-      return false;
-    }
-    active.forEach((c) => c.send(encrypted));
+    if (!active.length) return false;
+    active.forEach((c) => c.send(packet));
     return true;
   } else {
     if (!conn || !conn.open) {
       alert("Not connected to host yet.");
       return false;
     }
-    conn.send(encrypted);
+    conn.send(packet);
     return true;
+  }
+}
+
+async function sendEncryptedBinaryChunk(id, chunkBuffer) {
+  // Binary chunk layout: [1 byte idLen] [id UTF-8 bytes] [raw chunk bytes]
+  const idBytes = new TextEncoder().encode(id);
+  const combined = new Uint8Array(1 + idBytes.byteLength + chunkBuffer.byteLength);
+  combined[0] = idBytes.byteLength;
+  combined.set(idBytes, 1);
+  combined.set(new Uint8Array(chunkBuffer), 1 + idBytes.byteLength);
+
+  const packet = await packEncrypted(PACKET_CHUNK, combined);
+
+  if (isHost) {
+    const active = hostConns.filter((c) => c.open);
+    active.forEach((c) => c.send(packet));
+  } else if (conn && conn.open) {
+    conn.send(packet);
   }
 }
 
@@ -265,14 +371,12 @@ function renderQR(url) {
 async function initSession() {
   const parsed = parseHash();
   if (parsed.room && parsed.key) {
-    // Joiner Mode
     isHost = false;
     roomId = parsed.room;
     keyBase64 = parsed.key;
     cryptoKey = await importKey(keyBase64);
     setupJoiner();
   } else {
-    // Host Mode
     isHost = true;
     roomId = "pd-" + Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
     const generated = await generateKey();
@@ -291,8 +395,10 @@ function setupHost() {
   setStatus("Waiting for scan...", "waiting");
   peer = new Peer(roomId, peerConfig);
 
-  peer.on("open", () => {
+  peer.on("open", (id) => {
+    myPeerId = id;
     setStatus("Ready — Scan QR", "waiting");
+    renderClientsList(getHostRoster());
   });
 
   peer.on("connection", (incoming) => {
@@ -320,7 +426,6 @@ approveBtn.addEventListener("click", () => {
   pendingConn = null;
   hostConns.push(newConn);
   bindConnection(newConn);
-  sendEncryptedTo(newConn, { type: "system", text: `Connected to ${getDeviceLabel()}` });
 });
 
 rejectBtn.addEventListener("click", () => {
@@ -335,9 +440,11 @@ function setupJoiner() {
   setStatus("Connecting...", "waiting");
   peer = new Peer(peerConfig);
 
-  peer.on("open", () => {
+  peer.on("open", (id) => {
+    myPeerId = id;
     conn = peer.connect(roomId, {
       reliable: true,
+      serialization: "binary",
       metadata: { device: getDeviceLabel() },
     });
     bindConnection(conn);
@@ -356,10 +463,12 @@ function setupJoiner() {
 }
 
 function bindConnection(c) {
-  c.on("open", () => {
+  c.on("open", async () => {
     if (isHost) {
       const count = hostConns.filter((x) => x.open).length;
       setStatus(`${count} device(s) connected`, "online");
+      await sendEncryptedTo(c, { type: "system", text: `Connected to ${getDeviceLabel()}` });
+      await broadcastRoster();
     } else {
       setStatus("Connected (E2E Encrypted)", "online");
       pairCard.classList.add("hidden");
@@ -368,26 +477,30 @@ function bindConnection(c) {
     addSystemNotice(`Connected securely with ${c.metadata?.device || "peer"}.`);
   });
 
-  c.on("data", async (encryptedPayload) => {
-    // If we are the host (PC), relay to all OTHER connected devices (e.g., Android -> iPhone)
+  c.on("data", async (rawPacket) => {
+    // If we are the host (PC), relay raw encrypted binary packet to all OTHER devices
     if (isHost) {
       hostConns.forEach((other) => {
         if (other !== c && other.open) {
-          other.send(encryptedPayload);
+          other.send(rawPacket);
         }
       });
     }
 
     try {
-      const decryptedBuf = await decryptBytes(encryptedPayload);
-      const msg = JSON.parse(new TextDecoder().decode(decryptedBuf));
-      await handleIncomingMessage(msg);
+      const { typeByte, plainBuffer } = await unpackEncrypted(rawPacket);
+      if (typeByte === PACKET_JSON) {
+        const msg = JSON.parse(new TextDecoder().decode(plainBuffer));
+        await handleIncomingMessage(msg);
+      } else if (typeByte === PACKET_CHUNK) {
+        await handleIncomingBinaryChunk(plainBuffer);
+      }
     } catch (e) {
       console.error("Decryption failed:", e);
     }
   });
 
-  c.on("close", () => {
+  c.on("close", async () => {
     if (isHost) {
       hostConns = hostConns.filter((other) => other !== c);
       const count = hostConns.filter((x) => x.open).length;
@@ -396,9 +509,11 @@ function bindConnection(c) {
         count ? "online" : "waiting"
       );
       if (!count) disconnectBtn.classList.add("hidden");
+      await broadcastRoster();
     } else {
       setStatus("Disconnected", "error");
       pairCard.classList.remove("hidden");
+      clientsCard.classList.add("hidden");
       disconnectBtn.classList.add("hidden");
     }
     addSystemNotice(`${c.metadata?.device || "Peer"} disconnected.`);
@@ -430,11 +545,13 @@ manualJoinBtn.addEventListener("click", () => {
 });
 
 // =========================================
-// Messaging, Clipboard & Hybrid File Transfer (RAM vs Direct-to-Disk)
+// Messaging, Clipboard & Hybrid Raw Binary File Transfer
 // =========================================
 async function handleIncomingMessage(msg) {
   if (msg.type === "system") {
     addSystemNotice(msg.text);
+  } else if (msg.type === "clients-update") {
+    renderClientsList(msg.clients || []);
   } else if (msg.type === "text") {
     addTextCard(msg.text, "received");
   } else if (msg.type === "file-start") {
@@ -486,20 +603,6 @@ async function handleIncomingMessage(msg) {
         fill: progressEl.fill,
       };
     }
-  } else if (msg.type === "file-chunk") {
-    const entry = incomingFiles[msg.id];
-    if (!entry) return;
-    const chunkBytes = base64ToBytes(msg.data);
-    entry.received += chunkBytes.byteLength;
-
-    if (entry.mode === "disk" && entry.writer) {
-      await entry.writer.write(chunkBytes);
-    } else {
-      entry.chunks.push(chunkBytes);
-    }
-
-    const pct = Math.min(100, Math.round((entry.received / entry.size) * 100));
-    entry.fill.style.width = pct + "%";
   } else if (msg.type === "file-end") {
     const entry = incomingFiles[msg.id];
     if (!entry) return;
@@ -515,10 +618,31 @@ async function handleIncomingMessage(msg) {
   }
 }
 
+async function handleIncomingBinaryChunk(plainBuffer) {
+  const bytes = new Uint8Array(plainBuffer);
+  const idLen = bytes[0];
+  const id = new TextDecoder().decode(bytes.subarray(1, 1 + idLen));
+  const chunkBytes = bytes.subarray(1 + idLen);
+
+  const entry = incomingFiles[id];
+  if (!entry) return;
+
+  entry.received += chunkBytes.byteLength;
+  if (entry.mode === "disk" && entry.writer) {
+    await entry.writer.write(chunkBytes);
+  } else {
+    // Copy slice so underlying decrypted buffer can be GC'd cleanly
+    entry.chunks.push(new Uint8Array(chunkBytes));
+  }
+
+  const pct = Math.min(100, Math.round((entry.received / entry.size) * 100));
+  entry.fill.style.width = pct + "%";
+}
+
 sendTextBtn.addEventListener("click", async () => {
   const text = textInput.value.trim();
   if (!text) return;
-  const ok = await sendEncrypted({ type: "text", text });
+  const ok = await sendEncryptedJSON({ type: "text", text });
   if (ok) {
     addTextCard(text, "sent");
     textInput.value = "";
@@ -529,7 +653,7 @@ pasteSendBtn.addEventListener("click", async () => {
   try {
     const text = (await navigator.clipboard.readText()).trim();
     if (!text) return alert("Clipboard is empty.");
-    const ok = await sendEncrypted({ type: "text", text });
+    const ok = await sendEncryptedJSON({ type: "text", text });
     if (ok) addTextCard(text, "sent");
   } catch {
     alert("Clipboard read blocked by browser. Paste into the box and tap Send.");
@@ -554,7 +678,7 @@ async function sendFiles(files) {
       streamToDisk ? "disk" : "ram"
     );
 
-    await sendEncrypted({
+    await sendEncryptedJSON({
       type: "file-start",
       id,
       name: file.name,
@@ -563,7 +687,7 @@ async function sendFiles(files) {
       streamToDisk,
     });
 
-    // Always read one 64 KB slice at a time from disk (zero full-file RAM buffering on sender)
+    // Stream 128 KB binary slices directly from disk with native bufferedamountlow backpressure
     let offset = 0;
     while (offset < file.size) {
       const activeConns = isHost ? hostConns.filter((c) => c.open) : [conn];
@@ -573,19 +697,14 @@ async function sendFiles(files) {
 
       const slice = file.slice(offset, offset + CHUNK_SIZE);
       const chunkBuf = await slice.arrayBuffer();
-
-      await sendEncrypted({
-        type: "file-chunk",
-        id,
-        data: bytesToBase64(chunkBuf),
-      });
+      await sendEncryptedBinaryChunk(id, chunkBuf);
 
       offset += chunkBuf.byteLength;
       const pct = Math.min(100, Math.round((offset / file.size) * 100));
       fill.style.width = pct + "%";
     }
 
-    await sendEncrypted({ type: "file-end", id });
+    await sendEncryptedJSON({ type: "file-end", id });
 
     if (streamToDisk) {
       finalizeDiskFileCard(card, file.name, file.size, "sent");
@@ -630,7 +749,6 @@ streamFileInput.addEventListener("change", (e) => {
     typeof localVideo.captureStream === "function" ||
     typeof localVideo.mozCaptureStream === "function";
 
-  // iOS Safari frequently blocks or sends empty tracks with video.captureStream()
   if (isIOS || !canCapture) {
     addSystemNotice("iOS Safari doesn't support live file streaming—sending file instead.");
     sendFiles([file]);

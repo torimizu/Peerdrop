@@ -1,19 +1,19 @@
 <!DOCTYPE html>
 <html lang="en" data-theme="dark">
 <head>
-<!-- iOS / iPadOS Home Screen Icon -->
-<link rel="apple-touch-icon" sizes="192x192" href="icon-192.png" />
-<link rel="apple-touch-icon" sizes="512x512" href="icon-512.png" />
-<!-- Standard Web App Icons & Manifest -->
-<link rel="icon" type="image/png" sizes="192x192" href="icon-192.png" />
-<link rel="manifest" href="manifest.json" />
-<meta name="apple-mobile-web-app-capable" content="yes" />
-<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-<meta name="apple-mobile-web-app-title" content="PeerDrop" />
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>PeerDrop — Secure P2P Sync</title>
   <link rel="stylesheet" href="style.css" />
+  <!-- iOS / iPadOS Home Screen Icon -->
+  <link rel="apple-touch-icon" sizes="192x192" href="icon-192.png" />
+  <link rel="apple-touch-icon" sizes="512x512" href="icon-512.png" />
+  <!-- Standard Web App Icons & Manifest -->
+  <link rel="icon" type="image/png" sizes="192x192" href="icon-192.png" />
+  <link rel="manifest" href="manifest.json" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="PeerDrop" />
   <!-- PeerJS for WebRTC Signaling -->
   <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
   <!-- QRCode.js for instant mobile pairing -->
@@ -47,6 +47,15 @@
         <button id="rejectBtn" class="btn danger small">Reject</button>
       </div>
     </div>
+
+    <!-- Connected Clients Card (visible to all devices) -->
+    <section id="clientsCard" class="card clients-card hidden">
+      <div class="clients-header">
+        <h3>Connected Devices (<span id="clientsCount">1</span>)</h3>
+        <span class="small muted">E2E Encrypted • Raw Binary</span>
+      </div>
+      <div id="clientsList" class="clients-list"></div>
+    </section>
 
     <!-- Pairing / Connection Card -->
     <section id="pairCard" class="card pair-card">
