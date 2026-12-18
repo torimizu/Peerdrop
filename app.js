@@ -436,11 +436,22 @@ dropZone.addEventListener("drop", (e) => {
 });
 
 // =========================================
-// Live Video File Streaming & Screen Sharing
+// Live Video File Streaming (with iOS Fallback)
 // =========================================
 streamFileInput.addEventListener("change", (e) => {
   const file = e.target.files[0];
   if (!file || !conn || !conn.open) return;
+
+  const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent);
+  const canCapture = typeof localVideo.captureStream === "function" || typeof localVideo.mozCaptureStream === "function";
+
+  // iOS Safari frequently blocks or sends empty tracks with video.captureStream()
+  if (isIOS || !canCapture) {
+    addSystemNotice("iOS Safari doesn't support live file streaming—sending for instant inline playback instead.");
+    sendFiles([file]);
+    e.target.value = "";
+    return;
+  }
 
   stopActiveStream();
   const url = URL.createObjectURL(file);
@@ -450,15 +461,26 @@ streamFileInput.addEventListener("change", (e) => {
   streamTitle.textContent = `Streaming: ${file.name}`;
   streamSection.classList.remove("hidden");
 
-  localVideo.play().then(() => {
-    const stream = localVideo.captureStream
-      ? localVideo.captureStream()
-      : localVideo.mozCaptureStream();
-    localStream = stream;
-    currentCall = peer.call(conn.peer, stream);
-  }).catch(() => {
-    alert("Tap play on the local video preview to start streaming.");
-  });
+  localVideo.onloadedmetadata = () => {
+    localVideo.play().then(() => {
+      const stream = localVideo.captureStream
+        ? localVideo.captureStream()
+        : localVideo.mozCaptureStream();
+
+      if (!stream || stream.getVideoTracks().length === 0) {
+        addSystemNotice("Live stream unavailable for this format—sending file instead.");
+        stopActiveStream();
+        sendFiles([file]);
+        return;
+      }
+
+      localStream = stream;
+      currentCall = peer.call(conn.peer, stream);
+    }).catch(() => {
+      alert("Tap play on the local video preview to start streaming.");
+    });
+  };
+
   e.target.value = "";
 });
 
@@ -491,6 +513,9 @@ function attachRemoteStream(call, title) {
     localVideo.classList.add("hidden");
     streamTitle.textContent = title;
     streamSection.classList.remove("hidden");
+    remoteVideo.play().catch((err) => {
+      console.warn("Autoplay blocked, user can tap play:", err);
+    });
   });
   call.on("close", stopActiveStream);
 }
