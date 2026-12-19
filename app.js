@@ -1,6 +1,6 @@
 // =========================================
-// PeerDrop v5.1 — Web Worker AES-GCM (AAD), SHA-256, FIFO Queue,
-// Real-Time Peer Reconciliation, Heartbeat, Multi-Peer VP9 Screen Share
+// PeerDrop v5.2 — Patched Approval Queue, Binary Normalization,
+// Bidirectional Transfers & Multi-Peer VP9 Screen Share
 // =========================================
 
 const CHUNK_SIZE = 128 * 1024;
@@ -9,7 +9,7 @@ const BUFFER_LOW_WATER = 512 * 1024;
 const LARGE_FILE_THRESHOLD = 100 * 1024 * 1024;
 const MAX_RECONNECT_ATTEMPTS = 4;
 const LIVENESS_INTERVAL_MS = 12000;
-const SCREEN_MAX_BITRATE = 1_500_000; // 1.5 Mbps per peer
+const SCREEN_MAX_BITRATE = 1_500_000;
 const PACKET_JSON = 0;
 const PACKET_CHUNK = 1;
 
@@ -20,8 +20,8 @@ let myPeerId = null;
 let conn = null;
 let hostConns = [];
 let pendingQueue = [];
-let currentCall = null;         // Incoming remote call
-const peerCalls = new Map();    // Outgoing calls keyed by peerId (multi-peer fan-out)
+let currentCall = null;
+const peerCalls = new Map();
 let localStream = null;
 let roomId = null;
 let keyBase64 = null;
@@ -43,7 +43,7 @@ const activeTransfers = new Map();
 
 function ensureWorker() {
   if (worker) return worker;
-  worker = new Worker("crypto-worker.js?v=5.1");
+  worker = new Worker("crypto-worker.js?v=5.2");
   worker.onmessage = (e) => {
     const { reqId, ok, error, ...rest } = e.data;
     const entry = workerPending.get(reqId);
@@ -166,6 +166,20 @@ function getDeviceIcon(label) {
   return "🌐";
 }
 
+function isConnAlive(c) {
+  if (!c) return false;
+  if (c._closed) return false;
+  const dcState = c.dataChannel?.readyState;
+  if (dcState === "closed" || dcState === "closing") return false;
+  return Boolean(c.open || dcState === "open" || dcState === "connecting" || dcState === undefined);
+}
+
+function isConnReadyToSend(c) {
+  if (!c || c._closed) return false;
+  const dcState = c.dataChannel?.readyState;
+  return Boolean(c.open || dcState === "open");
+}
+
 function trackObjectUrl(url) {
   activeObjectUrls.add(url);
   return url;
@@ -280,9 +294,9 @@ qrFileInput.addEventListener("change", async (e) => {
   }
 });
 
-// FIFO approval queue
+// FIFO approval queue — NEVER filter out pre-open connections
 function pumpApprovalQueue() {
-  pendingQueue = pendingQueue.filter((c) => c.open !== false);
+  pendingQueue = pendingQueue.filter((c) => !c._closed);
   if (!pendingQueue.length) {
     approvalBanner.classList.add("hidden");
     return;
@@ -297,9 +311,8 @@ function pumpApprovalQueue() {
 approveBtn.addEventListener("click", () => {
   const nextConn = pendingQueue.shift();
   pumpApprovalQueue();
-  if (!nextConn) return;
-  // Prune any stale duplicate before adding
-  hostConns = hostConns.filter((x) => x.peer !== nextConn.peer && (x.open || x.dataChannel?.readyState === "connecting"));
+  if (!nextConn || nextConn._closed) return;
+  hostConns = hostConns.filter((x) => x.peer !== nextConn.peer && isConnAlive(x));
   hostConns.push(nextConn);
   bindConnection(nextConn);
   if (nextConn.metadata?.viaManualLink && qrShared) {
@@ -310,15 +323,16 @@ approveBtn.addEventListener("click", () => {
 
 rejectBtn.addEventListener("click", () => {
   const nextConn = pendingQueue.shift();
-  if (nextConn) nextConn.close();
+  if (nextConn) {
+    nextConn._closed = true;
+    try { nextConn.close(); } catch {}
+  }
   pumpApprovalQueue();
 });
 
 dismissSecurityBtn.addEventListener("click", () => securityBanner.classList.add("hidden"));
 
-// =========================================
 // Real-Time Roster Reconciliation & Heartbeat
-// =========================================
 function renderClientsList(roster) {
   clientsList.innerHTML = "";
   clientsCount.textContent = String(roster.length);
@@ -346,8 +360,7 @@ function getHostRoster() {
   const seen = new Set([myPeerId]);
   const roster = [{ id: myPeerId, device: getDeviceLabel(), isHost: true }];
   hostConns.forEach((c) => {
-    const isAlive = c.open && (!c.dataChannel || c.dataChannel.readyState === "open");
-    if (isAlive && !seen.has(c.peer)) {
+    if (isConnAlive(c) && !seen.has(c.peer)) {
       seen.add(c.peer);
       roster.push({ id: c.peer, device: c.metadata?.device || "Peer Device", isHost: false });
     }
@@ -359,7 +372,7 @@ async function syncConnectedPeers() {
   if (!isHost) return;
   const before = hostConns.length;
   hostConns = hostConns.filter((c) => {
-    const alive = c.open || c.dataChannel?.readyState === "open" || c.dataChannel?.readyState === "connecting";
+    const alive = isConnAlive(c);
     if (!alive) closePeerCall(c.peer);
     return alive;
   });
@@ -373,7 +386,7 @@ async function syncConnectedPeers() {
   else disconnectBtn.classList.add("hidden");
 
   renderClientsList(roster);
-  if (activeCount > 0 || before !== hostConns.length) {
+  if (hostConns.some(isConnReadyToSend) || before !== hostConns.length) {
     await sendEncryptedJSON({ type: "clients-update", clients: roster });
   }
 }
@@ -391,9 +404,10 @@ function startLivenessLoop() {
 async function kickPeer(peerId, label) {
   const target = hostConns.find((c) => c.peer === peerId);
   if (!target) return;
+  target._closed = true;
   closePeerCall(peerId);
   await sendEncryptedTo(target, { type: "system", text: "Disconnected by host." });
-  target.close();
+  try { target.close(); } catch {}
   hostConns = hostConns.filter((c) => c !== target);
   addSystemNotice(`Removed ${label} from room.`);
   await syncConnectedPeers();
@@ -402,7 +416,7 @@ async function kickPeer(peerId, label) {
 // Per-peer backpressure
 function waitForBuffer(c) {
   const dc = c?.dataChannel;
-  if (!c || !c.open || !dc || dc.bufferedAmount <= BUFFER_HIGH_WATER) {
+  if (!isConnReadyToSend(c) || !dc || dc.bufferedAmount <= BUFFER_HIGH_WATER) {
     return Promise.resolve();
   }
   return new Promise((resolve) => {
@@ -451,12 +465,13 @@ reconnectBtn.addEventListener("click", () => {
 disconnectBtn.addEventListener("click", () => {
   stopActiveStream();
   if (isHost) {
-    hostConns.forEach((c) => c.close());
+    hostConns.forEach((c) => { c._closed = true; try { c.close(); } catch {} });
     hostConns = [];
     setStatus("Waiting for scan...", "waiting");
     renderClientsList(getHostRoster());
   } else if (conn) {
-    conn.close();
+    conn._closed = true;
+    try { conn.close(); } catch {}
     conn = null;
     setStatus("Disconnected", "error");
     pairCard.classList.remove("hidden");
@@ -465,16 +480,27 @@ disconnectBtn.addEventListener("click", () => {
   disconnectBtn.classList.add("hidden");
 });
 
+// Binary frame normalization (handles ArrayBuffer, TypedArray, and Blob)
+async function normalizeBinaryFrame(rawPacket) {
+  if (rawPacket instanceof ArrayBuffer) return rawPacket;
+  if (ArrayBuffer.isView(rawPacket)) {
+    return rawPacket.buffer.slice(rawPacket.byteOffset, rawPacket.byteOffset + rawPacket.byteLength);
+  }
+  if (typeof Blob !== "undefined" && rawPacket instanceof Blob) {
+    return rawPacket.arrayBuffer();
+  }
+  throw new Error("Unsupported binary frame type");
+}
+
 // Worker-backed AES-GCM (AAD) + SHA-256
 async function packEncrypted(typeByte, plainBuffer) {
-  const res = await callWorker({ op: "encrypt", typeByte, plainBuffer }, [plainBuffer]);
+  const copy = plainBuffer.slice(0);
+  const res = await callWorker({ op: "encrypt", typeByte, plainBuffer: copy }, [copy]);
   return res.packet;
 }
 
 async function unpackEncrypted(rawPacket) {
-  const buf = rawPacket instanceof ArrayBuffer
-    ? rawPacket
-    : rawPacket.buffer.slice(rawPacket.byteOffset, rawPacket.byteOffset + rawPacket.byteLength);
+  const buf = await normalizeBinaryFrame(rawPacket);
   return callWorker({ op: "decrypt", rawPacket: buf }, [buf]);
 }
 
@@ -485,7 +511,7 @@ async function computeSha256Hex(buffer) {
 }
 
 async function sendEncryptedTo(targetConn, obj) {
-  if (!targetConn || !targetConn.open) return false;
+  if (!isConnReadyToSend(targetConn)) return false;
   const encoded = new TextEncoder().encode(JSON.stringify(obj));
   const packet = await packEncrypted(PACKET_JSON, encoded.buffer);
   targetConn.send(packet);
@@ -496,12 +522,12 @@ async function sendEncryptedJSON(obj) {
   const encoded = new TextEncoder().encode(JSON.stringify(obj));
   const packet = await packEncrypted(PACKET_JSON, encoded.buffer);
   if (isHost) {
-    const active = hostConns.filter((c) => c.open);
+    const active = hostConns.filter(isConnReadyToSend);
     if (!active.length) return false;
     active.forEach((c) => c.send(packet));
     return true;
   }
-  if (!conn || !conn.open) {
+  if (!isConnReadyToSend(conn)) {
     alert("Not connected to host yet.");
     return false;
   }
@@ -517,7 +543,7 @@ async function sendEncryptedBinaryChunk(id, chunkBuffer, targetConns) {
   combined.set(new Uint8Array(chunkBuffer), 1 + idBytes.byteLength);
   const packet = await packEncrypted(PACKET_CHUNK, combined.buffer);
   targetConns.forEach((c) => {
-    if (c.open) c.send(packet);
+    if (isConnReadyToSend(c)) c.send(packet);
   });
 }
 
@@ -587,6 +613,11 @@ function setupHost() {
   });
 
   peer.on("connection", (incoming) => {
+    incoming._closed = false;
+    incoming.once("close", () => {
+      incoming._closed = true;
+      pumpApprovalQueue();
+    });
     pendingQueue.push(incoming);
     pumpApprovalQueue();
   });
@@ -598,7 +629,7 @@ function setupHost() {
 
   peer.on("error", (err) => {
     console.error("Peer error:", err);
-    setStatus("Connection error", "error");
+    setStatus(`Peer error: ${err?.type || "connection"}`, "error");
   });
 }
 
@@ -638,7 +669,6 @@ function bindConnection(c) {
     if (isHost) {
       await sendEncryptedTo(c, { type: "system", text: `Connected to ${getDeviceLabel()}` });
       await syncConnectedPeers();
-      // If a screen/video stream is already active, immediately call the late joiner
       if (localStream) {
         callPeerWithStream(c.peer, localStream);
       }
@@ -652,13 +682,17 @@ function bindConnection(c) {
   });
 
   c.on("data", async (rawPacket) => {
+    let relayBuf = null;
     if (isHost) {
-      hostConns.forEach((other) => {
-        if (other !== c && other.open) other.send(rawPacket);
-      });
+      try {
+        relayBuf = await normalizeBinaryFrame(rawPacket);
+        hostConns.forEach((other) => {
+          if (other !== c && isConnReadyToSend(other)) other.send(relayBuf.slice(0));
+        });
+      } catch {}
     }
     try {
-      const { typeByte, plainBuffer } = await unpackEncrypted(rawPacket);
+      const { typeByte, plainBuffer } = await unpackEncrypted(relayBuf || rawPacket);
       if (typeByte === PACKET_JSON) {
         const msg = JSON.parse(new TextDecoder().decode(plainBuffer));
         await handleIncomingMessage(msg);
@@ -667,10 +701,12 @@ function bindConnection(c) {
       }
     } catch (e) {
       console.error("Decrypt failed:", e);
+      addSystemNotice("Decrypt failed on an incoming packet (check room link/key).");
     }
   });
 
   c.on("close", async () => {
+    c._closed = true;
     closePeerCall(c.peer);
     if (isHost) {
       hostConns = hostConns.filter((other) => other !== c);
@@ -868,7 +904,7 @@ pasteSendBtn.addEventListener("click", async () => {
 
 async function sendFiles(files) {
   for (const file of files) {
-    const activeConns = isHost ? hostConns.filter((c) => c.open) : (conn && conn.open ? [conn] : []);
+    const activeConns = isHost ? hostConns.filter(isConnReadyToSend) : (isConnReadyToSend(conn) ? [conn] : []);
     if (!activeConns.length) {
       alert("Connect a device first before sending files.");
       return;
@@ -900,7 +936,7 @@ async function sendFiles(files) {
     let nextChunkPromise = offset < file.size ? file.slice(0, CHUNK_SIZE).arrayBuffer() : null;
 
     while (offset < file.size && !state.cancelled) {
-      const targets = isHost ? hostConns.filter((c) => c.open) : (conn && conn.open ? [conn] : []);
+      const targets = isHost ? hostConns.filter(isConnReadyToSend) : (isConnReadyToSend(conn) ? [conn] : []);
       if (!targets.length) break;
       await Promise.all(targets.map((c) => waitForBuffer(c)));
 
@@ -946,14 +982,12 @@ dropZone.addEventListener("drop", (e) => {
   if (e.dataTransfer.files.length) sendFiles(e.dataTransfer.files);
 });
 
-// =========================================
 // Multi-Peer Streaming Fan-Out + VP9 Preference + Bitrate Cap
-// =========================================
 function getActivePeerIds() {
   if (isHost) {
-    return hostConns.filter((c) => c.open).map((c) => c.peer);
+    return hostConns.filter(isConnReadyToSend).map((c) => c.peer);
   }
-  return conn && conn.open ? [conn.peer] : [];
+  return isConnReadyToSend(conn) ? [conn.peer] : [];
 }
 
 function preferCodec(pc, mimeType = "video/VP9") {
@@ -1001,7 +1035,6 @@ function callPeerWithStream(peerId, stream) {
         applyVideoSenderTuning(pc, SCREEN_MAX_BITRATE);
       }
     });
-    // Also apply immediately in case sender is already ready
     setTimeout(() => applyVideoSenderTuning(pc, SCREEN_MAX_BITRATE), 300);
   }
 
