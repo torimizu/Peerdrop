@@ -2,9 +2,9 @@
 <html lang="en" data-theme="dark">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>PeerDrop — Secure P2P Sync</title>
-  <link rel="stylesheet" href="style.css?v=4" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>PeerDrop v5.1 — Secure P2P Sync</title>
+  <link rel="stylesheet" href="style.css?v=5.1" />
   <!-- iOS / iPadOS Home Screen Icon -->
   <link rel="apple-touch-icon" sizes="192x192" href="icon-192.png" />
   <link rel="apple-touch-icon" sizes="512x512" href="icon-512.png" />
@@ -14,13 +14,10 @@
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="PeerDrop" />
-  <!-- PeerJS for WebRTC Signaling -->
+  <!-- Pinned CDN versions -->
   <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
-  <!-- QRCode.js for generating pairing QR codes -->
   <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
-  <!-- html5-qrcode for built-in in-app QR scanner -->
   <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
-  <!-- StreamSaver.js for cross-platform direct-to-disk streaming (iOS, Android, PC) -->
   <script src="https://cdn.jsdelivr.net/npm/streamsaver@2.0.6/StreamSaver.min.js"></script>
 </head>
 <body>
@@ -33,30 +30,39 @@
       </div>
       <div class="header-actions">
         <button id="scanQrBtn" class="icon-btn" title="Scan QR to Join">📷 Scan QR</button>
+        <button id="reconnectBtn" class="icon-btn hidden" title="Reconnect Signaling">🔄 Reconnect</button>
         <button id="disconnectBtn" class="icon-btn hidden" title="Disconnect">🔌 Disconnect</button>
         <button id="wakeLockBtn" class="icon-btn" title="Keep Screen Awake">⚡ Wake Off</button>
         <button id="themeBtn" class="icon-btn" title="Toggle Theme">☀️</button>
       </div>
     </header>
 
-    <!-- In-App QR Scanner Modal -->
-    <div id="scannerModal" class="modal-backdrop hidden">
-      <div class="modal-card">
-        <div class="modal-header">
-          <h3>Scan Room QR Code</h3>
-          <button id="closeScannerBtn" class="btn danger small">Close</button>
-        </div>
-        <div id="qrReader" class="qr-reader"></div>
-        <p class="small muted" style="margin: 10px 0 0; text-align: center;">
-          Point your camera at another device's PeerDrop QR code to join instantly.
-        </p>
+    <!-- Update Available Toast -->
+    <div id="updateBanner" class="banner update-banner hidden">
+      <div>
+        <strong>Update Available</strong>
+        <p>A newer PeerDrop build is ready.</p>
+      </div>
+      <div class="banner-actions">
+        <button id="applyUpdateBtn" class="btn primary small">Reload Now</button>
       </div>
     </div>
 
-    <!-- Approval Banner (Host only) -->
+    <!-- Security / Link Warning Banner -->
+    <div id="securityBanner" class="banner warn-banner hidden">
+      <div>
+        <strong>Room Link Alert</strong>
+        <p id="securityText">A device joined via a pasted link after you shared the QR.</p>
+      </div>
+      <div class="banner-actions">
+        <button id="dismissSecurityBtn" class="btn secondary small">Dismiss</button>
+      </div>
+    </div>
+
+    <!-- Approval Banner (Host only, FIFO queue) -->
     <div id="approvalBanner" class="banner hidden">
       <div>
-        <strong>Incoming Connection</strong>
+        <strong>Incoming Connection (<span id="pendingQueueCount">1</span> queued)</strong>
         <p id="approvalText">A device wants to connect.</p>
       </div>
       <div class="banner-actions">
@@ -65,11 +71,31 @@
       </div>
     </div>
 
-    <!-- Connected Clients Card (visible to all devices) -->
+    <!-- In-App QR Scanner Modal + Image Fallback -->
+    <div id="scannerModal" class="modal-backdrop hidden">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h3>Scan Room QR Code</h3>
+          <button id="closeScannerBtn" class="btn danger small">Close</button>
+        </div>
+        <div id="qrReader" class="qr-reader"></div>
+        <div class="scanner-fallback">
+          <label class="btn secondary small file-label">
+            🖼️ Upload QR Screenshot
+            <input type="file" id="qrFileInput" accept="image/*" hidden />
+          </label>
+        </div>
+        <p class="small muted" style="margin: 8px 0 0; text-align: center;">
+          Point camera at a PeerDrop QR code or upload a screenshot.
+        </p>
+      </div>
+    </div>
+
+    <!-- Connected Clients Card (visible to all devices; host can click peer pill to kick) -->
     <section id="clientsCard" class="card clients-card hidden">
       <div class="clients-header">
         <h3>Connected Devices (<span id="clientsCount">1</span>)</h3>
-        <span class="small muted">E2E Encrypted • Raw Binary</span>
+        <span class="small muted" id="clientsHint">E2E AES-GCM (AAD) • VP9 Stream Fan-Out</span>
       </div>
       <div id="clientsList" class="clients-list"></div>
     </section>
@@ -79,8 +105,8 @@
       <div class="pair-info">
         <h2>Connect Your Devices</h2>
         <p class="muted">
-          Scan this QR code with your iPhone, iPad, or Android camera—or tap <strong>Scan QR</strong> at the top of the app.
-          All data is encrypted end-to-end with <strong>AES-256-GCM</strong>.
+          Scan this QR code or tap <strong>Scan QR</strong> inside the app.
+          Encrypted end-to-end with <strong>AES-256-GCM + Room AAD</strong>.
         </p>
         <div class="link-row">
           <input type="text" id="shareUrlInput" readonly />
@@ -95,7 +121,7 @@
       </div>
       <div class="qr-box">
         <div id="qrcode"></div>
-        <span class="small muted">Key stays inside <code>#</code> (never sent to server)</span>
+        <span class="small muted">Key stays inside <code>#</code></span>
       </div>
     </section>
 
@@ -111,12 +137,11 @@
 
     <!-- Main Workspace -->
     <main class="workspace">
-      <!-- Composer -->
       <section class="card composer">
         <textarea
           id="textInput"
           rows="3"
-          placeholder="Type or paste text, notes, or links to send instantly..."
+          placeholder="Type or paste text, notes, or links... (Cmd/Ctrl+Enter to send)"
         ></textarea>
         <div class="composer-actions">
           <div class="left-tools">
@@ -136,20 +161,19 @@
         <div class="transfer-mode-row">
           <label class="mode-toggle small muted">
             <input type="checkbox" id="directDiskToggle" checked />
-            <span>Auto write large files (&gt;100 MB) straight to disk</span>
+            <span>Auto stream &gt;100 MB to disk (off on iOS unless forced)</span>
           </label>
-          <span class="small muted">Smaller files stay in RAM for instant inline preview.</span>
+          <span class="small muted">SHA-256 verified • VP9 (1.5 Mbps cap)</span>
         </div>
         <div id="dropZone" class="drop-zone">
-          Drop files here to transfer directly over WebRTC (under 100 MB plays inline; large files stream to disk!)
+          Drop files here to transfer directly over WebRTC
         </div>
       </section>
 
-      <!-- Transfer & Clipboard Feed -->
       <section class="card feed-card">
         <div class="feed-header">
           <h3>Shared Feed</h3>
-          <button id="clearFeedBtn" class="btn ghost small">Clear</button>
+          <button id="clearFeedBtn" class="btn ghost small">Clear & Free RAM</button>
         </div>
         <div id="feed" class="feed">
           <div class="empty-state" id="emptyState">
@@ -160,6 +184,6 @@
     </main>
   </div>
 
-  <script src="app.js?v=4"></script>
+  <script src="app.js?v=5.1"></script>
 </body>
 </html>

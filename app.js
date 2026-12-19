@@ -1,156 +1,152 @@
 // =========================================
-// PeerDrop — Secure Multi-Device WebRTC Drop & Sync App
-// Raw Binary AES-256-GCM Chunks + bufferedamountlow + Hybrid RAM/Disk + In-App QR Scanner
+// PeerDrop v5.1 — Web Worker AES-GCM (AAD), SHA-256, FIFO Queue,
+// Real-Time Peer Reconciliation, Heartbeat, Multi-Peer VP9 Screen Share
 // =========================================
 
-const CHUNK_SIZE = 128 * 1024;                  // 128 KB binary chunks (fast & safe cross-browser)
-const BUFFER_HIGH_WATER = 2 * 1024 * 1024;      // 2 MB high water mark
-const BUFFER_LOW_WATER = 512 * 1024;            // 512 KB low water mark for bufferedamountlow
-const LARGE_FILE_THRESHOLD = 100 * 1024 * 1024; // 100 MB threshold for auto disk streaming
+const CHUNK_SIZE = 128 * 1024;
+const BUFFER_HIGH_WATER = 2 * 1024 * 1024;
+const BUFFER_LOW_WATER = 512 * 1024;
+const LARGE_FILE_THRESHOLD = 100 * 1024 * 1024;
+const MAX_RECONNECT_ATTEMPTS = 4;
+const LIVENESS_INTERVAL_MS = 12000;
+const SCREEN_MAX_BITRATE = 1_500_000; // 1.5 Mbps per peer
+const PACKET_JSON = 0;
+const PACKET_CHUNK = 1;
+
+const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent);
 
 let peer = null;
 let myPeerId = null;
-let conn = null;            // Used by joiners (Android / iPhone / iPad)
-let hostConns = [];         // Used by host (PC) to hold ALL connected devices
-let currentCall = null;
+let conn = null;
+let hostConns = [];
+let pendingQueue = [];
+let currentCall = null;         // Incoming remote call
+const peerCalls = new Map();    // Outgoing calls keyed by peerId (multi-peer fan-out)
 let localStream = null;
-let cryptoKey = null;
 let roomId = null;
 let keyBase64 = null;
 let isHost = true;
+let qrShared = false;
 let wakeLock = null;
-let pendingConn = null;
+let reconnectAttempts = 0;
+let livenessTimer = null;
 let html5QrScanner = null;
+let waitingWorker = null;
 
-// WebRTC ICE Server Config (STUN + optional TURN for strict 4G/5G networks)
+// Worker RPC bridge
+let worker = null;
+let workerSeq = 0;
+const workerPending = new Map();
+const activeObjectUrls = new Set();
+const incomingFiles = {};
+const activeTransfers = new Map();
+
+function ensureWorker() {
+  if (worker) return worker;
+  worker = new Worker("crypto-worker.js?v=5.1");
+  worker.onmessage = (e) => {
+    const { reqId, ok, error, ...rest } = e.data;
+    const entry = workerPending.get(reqId);
+    if (!entry) return;
+    workerPending.delete(reqId);
+    if (ok) entry.resolve(rest);
+    else entry.reject(new Error(error || "Worker error"));
+  };
+  return worker;
+}
+
+function callWorker(payload, transfer = []) {
+  const w = ensureWorker();
+  const reqId = ++workerSeq;
+  return new Promise((resolve, reject) => {
+    workerPending.set(reqId, { resolve, reject });
+    w.postMessage({ reqId, ...payload }, transfer);
+  });
+}
+
 const peerConfig = {
   debug: 1,
   config: {
-    iceServers: [
-      { urls: "stun:stun.l.google.com:19302" },
-      // Uncomment and add your free TURN credentials here (e.g., Metered.ca or ExpressTURN)
-      // for reliable Mobile Data <-> Mobile Data connections:
-      // {
-      //   urls: "turn:a.relay.metered.ca:80",
-      //   username: "YOUR_USERNAME",
-      //   credential: "YOUR_PASSWORD",
-      // },
-      // {
-      //   urls: "turn:a.relay.metered.ca:443?transport=tcp",
-      //   username: "YOUR_USERNAME",
-      //   credential: "YOUR_PASSWORD",
-      // },
-    ],
+    iceServers: [{ urls: "stun:stun.l.google.com:19302" }],
   },
 };
 
-// Incoming file buffers / disk writers
-const incomingFiles = {};
+// DOM
+const el = (id) => document.getElementById(id);
+const statusDot = el("statusDot");
+const statusText = el("statusText");
+const scanQrBtn = el("scanQrBtn");
+const reconnectBtn = el("reconnectBtn");
+const disconnectBtn = el("disconnectBtn");
+const updateBanner = el("updateBanner");
+const applyUpdateBtn = el("applyUpdateBtn");
+const securityBanner = el("securityBanner");
+const securityText = el("securityText");
+const dismissSecurityBtn = el("dismissSecurityBtn");
+const approvalBanner = el("approvalBanner");
+const pendingQueueCount = el("pendingQueueCount");
+const approvalText = el("approvalText");
+const approveBtn = el("approveBtn");
+const rejectBtn = el("rejectBtn");
+const scannerModal = el("scannerModal");
+const closeScannerBtn = el("closeScannerBtn");
+const qrFileInput = el("qrFileInput");
+const clientsCard = el("clientsCard");
+const clientsCount = el("clientsCount");
+const clientsList = el("clientsList");
+const shareUrlInput = el("shareUrlInput");
+const copyUrlBtn = el("copyUrlBtn");
+const newRoomBtn = el("newRoomBtn");
+const manualLinkInput = el("manualLinkInput");
+const manualJoinBtn = el("manualJoinBtn");
+const qrcodeEl = el("qrcode");
+const pairCard = el("pairCard");
+const textInput = el("textInput");
+const sendTextBtn = el("sendTextBtn");
+const pasteSendBtn = el("pasteSendBtn");
+const fileInput = el("fileInput");
+const streamFileInput = el("streamFileInput");
+const shareScreenBtn = el("shareScreenBtn");
+const directDiskToggle = el("directDiskToggle");
+const dropZone = el("dropZone");
+const streamSection = el("streamSection");
+const streamTitle = el("streamTitle");
+const remoteVideo = el("remoteVideo");
+const localVideo = el("localVideo");
+const closeStreamBtn = el("closeStreamBtn");
+const feed = el("feed");
+const emptyState = el("emptyState");
+const clearFeedBtn = el("clearFeedBtn");
+const themeBtn = el("themeBtn");
+const wakeLockBtn = el("wakeLockBtn");
 
-// DOM References
-const statusDot = document.getElementById("statusDot");
-const statusText = document.getElementById("statusText");
-const scanQrBtn = document.getElementById("scanQrBtn");
-const scannerModal = document.getElementById("scannerModal");
-const closeScannerBtn = document.getElementById("closeScannerBtn");
-const disconnectBtn = document.getElementById("disconnectBtn");
-const clientsCard = document.getElementById("clientsCard");
-const clientsCount = document.getElementById("clientsCount");
-const clientsList = document.getElementById("clientsList");
-const shareUrlInput = document.getElementById("shareUrlInput");
-const copyUrlBtn = document.getElementById("copyUrlBtn");
-const newRoomBtn = document.getElementById("newRoomBtn");
-const manualLinkInput = document.getElementById("manualLinkInput");
-const manualJoinBtn = document.getElementById("manualJoinBtn");
-const qrcodeEl = document.getElementById("qrcode");
-const pairCard = document.getElementById("pairCard");
-
-const approvalBanner = document.getElementById("approvalBanner");
-const approvalText = document.getElementById("approvalText");
-const approveBtn = document.getElementById("approveBtn");
-const rejectBtn = document.getElementById("rejectBtn");
-
-const textInput = document.getElementById("textInput");
-const sendTextBtn = document.getElementById("sendTextBtn");
-const pasteSendBtn = document.getElementById("pasteSendBtn");
-const fileInput = document.getElementById("fileInput");
-const streamFileInput = document.getElementById("streamFileInput");
-const shareScreenBtn = document.getElementById("shareScreenBtn");
-const directDiskToggle = document.getElementById("directDiskToggle");
-const dropZone = document.getElementById("dropZone");
-
-const streamSection = document.getElementById("streamSection");
-const streamTitle = document.getElementById("streamTitle");
-const remoteVideo = document.getElementById("remoteVideo");
-const localVideo = document.getElementById("localVideo");
-const closeStreamBtn = document.getElementById("closeStreamBtn");
-
-const feed = document.getElementById("feed");
-const emptyState = document.getElementById("emptyState");
-const clearFeedBtn = document.getElementById("clearFeedBtn");
-const themeBtn = document.getElementById("themeBtn");
-const wakeLockBtn = document.getElementById("wakeLockBtn");
-
-// =========================================
-// In-App QR Code Scanner
-// =========================================
-async function openQrScanner() {
-  if (typeof Html5Qrcode === "undefined") {
-    alert("QR scanner library failed to load. Check your internet connection.");
-    return;
-  }
-  scannerModal.classList.remove("hidden");
-  html5QrScanner = new Html5Qrcode("qrReader");
-  try {
-    await html5QrScanner.start(
-      { facingMode: "environment" },
-      { fps: 10, qrbox: { width: 240, height: 240 } },
-      async (decodedText) => {
-        const idx = decodedText.indexOf("#room=");
-        if (idx !== -1) {
-          await closeQrScanner();
-          location.hash = decodedText.slice(idx);
-          location.reload();
-        }
-      },
-      () => {}
-    );
-  } catch (err) {
-    console.warn("Camera error:", err);
-    alert("Could not access camera. Please allow camera permission and try again.");
-    await closeQrScanner();
-  }
+if (isIOS && directDiskToggle) {
+  directDiskToggle.checked = false;
 }
 
-async function closeQrScanner() {
-  scannerModal.classList.add("hidden");
-  if (html5QrScanner) {
-    try {
-      if (html5QrScanner.isScanning) {
-        await html5QrScanner.stop();
-      }
-      html5QrScanner.clear();
-    } catch (e) {
-      console.warn("Scanner stop error:", e);
-    }
-    html5QrScanner = null;
-  }
-}
-
-scanQrBtn.addEventListener("click", openQrScanner);
-closeScannerBtn.addEventListener("click", closeQrScanner);
-scannerModal.addEventListener("click", (e) => {
-  if (e.target === scannerModal) closeQrScanner();
-});
-
-// =========================================
-// Helpers: Status, Device Icons, Clients Card, Theme, Wake Lock
-// =========================================
 function setStatus(text, state = "waiting") {
   statusText.textContent = text;
   statusDot.className = "dot";
   if (state === "online") statusDot.classList.add("online");
   if (state === "error") statusDot.classList.add("error");
+}
+
+function escapeHtml(str) {
+  return String(str).replace(/[&<>"']/g, (m) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  }[m]));
+}
+
+function linkify(text) {
+  const escaped = escapeHtml(text);
+  return escaped.replace(/(https?:\/\/[^\s]+)/g, '<a href="$1" target="_blank" rel="noopener noreferrer">$1</a>');
+}
+
+function formatBytes(bytes) {
+  if (bytes < 1024) return bytes + " B";
+  if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + " KB";
+  if (bytes < 1024 * 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(2) + " MB";
+  return (bytes / (1024 * 1024 * 1024)).toFixed(2) + " GB";
 }
 
 function getDeviceLabel() {
@@ -170,77 +166,240 @@ function getDeviceIcon(label) {
   return "🌐";
 }
 
-function renderClientsList(roster) {
-  clientsList.innerHTML = "";
-  clientsCount.textContent = roster.length;
+function trackObjectUrl(url) {
+  activeObjectUrls.add(url);
+  return url;
+}
 
-  roster.forEach((client) => {
-    const pill = document.createElement("div");
-    pill.className = "client-pill" + (client.id === myPeerId ? " is-you" : "");
-    const icon = getDeviceIcon(client.device);
-    const youTag = client.id === myPeerId ? '<span class="client-tag">You</span>' : "";
-    const hostTag = client.isHost ? '<span class="client-tag host">Host</span>' : "";
-    pill.innerHTML = `
-      <span class="client-dot"></span>
-      <span>${icon} ${escapeHtml(client.device)}</span>
-      ${youTag}
-      ${hostTag}
-    `;
-    clientsList.appendChild(pill);
-  });
-
-  if (roster.length > 0) {
-    clientsCard.classList.remove("hidden");
+function releaseObjectUrl(url) {
+  if (url && activeObjectUrls.has(url)) {
+    URL.revokeObjectURL(url);
+    activeObjectUrls.delete(url);
   }
 }
 
-function getHostRoster() {
-  const roster = [
-    { id: myPeerId, device: getDeviceLabel(), isHost: true },
-  ];
-  hostConns.forEach((c) => {
-    if (c.open) {
-      roster.push({
-        id: c.peer,
-        device: c.metadata?.device || "Peer Device",
-        isHost: false,
+function releaseAllObjectUrls() {
+  activeObjectUrls.forEach((u) => URL.revokeObjectURL(u));
+  activeObjectUrls.clear();
+}
+
+// Service Worker registration & update toast
+async function initServiceWorker() {
+  if (!("serviceWorker" in navigator)) return;
+  try {
+    const reg = await navigator.serviceWorker.register("./service.js");
+    if (reg.waiting) {
+      waitingWorker = reg.waiting;
+      updateBanner.classList.remove("hidden");
+    }
+    reg.addEventListener("updatefound", () => {
+      const installing = reg.installing;
+      if (!installing) return;
+      installing.addEventListener("statechange", () => {
+        if (installing.state === "installed" && navigator.serviceWorker.controller) {
+          waitingWorker = installing;
+          updateBanner.classList.remove("hidden");
+        }
       });
+    });
+    navigator.serviceWorker.addEventListener("controllerchange", () => {
+      location.reload();
+    });
+  } catch (e) {
+    console.warn("SW register skipped:", e);
+  }
+}
+
+applyUpdateBtn.addEventListener("click", () => {
+  if (waitingWorker) {
+    waitingWorker.postMessage({ type: "SKIP_WAITING" });
+  } else {
+    location.reload();
+  }
+});
+
+// Scanner + Image Fallback
+async function handleDecodedQrText(decodedText) {
+  const idx = decodedText.indexOf("#room=");
+  if (idx !== -1) {
+    await closeQrScanner();
+    location.hash = decodedText.slice(idx);
+    location.reload();
+  }
+}
+
+async function openQrScanner() {
+  if (typeof Html5Qrcode === "undefined") {
+    alert("QR scanner library unavailable. You can still upload a QR screenshot.");
+    scannerModal.classList.remove("hidden");
+    return;
+  }
+  scannerModal.classList.remove("hidden");
+  html5QrScanner = new Html5Qrcode("qrReader");
+  try {
+    await html5QrScanner.start(
+      { facingMode: "environment" },
+      { fps: 10, qrbox: { width: 240, height: 240 } },
+      handleDecodedQrText,
+      () => {}
+    );
+  } catch (err) {
+    console.warn("Camera unavailable, use screenshot upload:", err);
+  }
+}
+
+async function closeQrScanner() {
+  scannerModal.classList.add("hidden");
+  if (html5QrScanner) {
+    try {
+      if (html5QrScanner.isScanning) await html5QrScanner.stop();
+      html5QrScanner.clear();
+    } catch {}
+    html5QrScanner = null;
+  }
+}
+
+scanQrBtn.addEventListener("click", openQrScanner);
+closeScannerBtn.addEventListener("click", closeQrScanner);
+scannerModal.addEventListener("click", (e) => {
+  if (e.target === scannerModal) closeQrScanner();
+});
+
+qrFileInput.addEventListener("change", async (e) => {
+  const file = e.target.files?.[0];
+  if (!file || typeof Html5Qrcode === "undefined") return;
+  const tempScanner = new Html5Qrcode("qrReader");
+  try {
+    const decoded = await tempScanner.scanFile(file, true);
+    await handleDecodedQrText(decoded);
+  } catch {
+    alert("Could not read a PeerDrop QR code from that image.");
+  } finally {
+    try { tempScanner.clear(); } catch {}
+    e.target.value = "";
+  }
+});
+
+// FIFO approval queue
+function pumpApprovalQueue() {
+  pendingQueue = pendingQueue.filter((c) => c.open !== false);
+  if (!pendingQueue.length) {
+    approvalBanner.classList.add("hidden");
+    return;
+  }
+  const head = pendingQueue[0];
+  const label = head.metadata?.device || "Unknown Device";
+  pendingQueueCount.textContent = String(pendingQueue.length);
+  approvalText.textContent = `"${label}" wants to join your encrypted room.`;
+  approvalBanner.classList.remove("hidden");
+}
+
+approveBtn.addEventListener("click", () => {
+  const nextConn = pendingQueue.shift();
+  pumpApprovalQueue();
+  if (!nextConn) return;
+  // Prune any stale duplicate before adding
+  hostConns = hostConns.filter((x) => x.peer !== nextConn.peer && (x.open || x.dataChannel?.readyState === "connecting"));
+  hostConns.push(nextConn);
+  bindConnection(nextConn);
+  if (nextConn.metadata?.viaManualLink && qrShared) {
+    securityText.textContent = `"${nextConn.metadata.device || "Device"}" joined via a pasted link after QR sharing.`;
+    securityBanner.classList.remove("hidden");
+  }
+});
+
+rejectBtn.addEventListener("click", () => {
+  const nextConn = pendingQueue.shift();
+  if (nextConn) nextConn.close();
+  pumpApprovalQueue();
+});
+
+dismissSecurityBtn.addEventListener("click", () => securityBanner.classList.add("hidden"));
+
+// =========================================
+// Real-Time Roster Reconciliation & Heartbeat
+// =========================================
+function renderClientsList(roster) {
+  clientsList.innerHTML = "";
+  clientsCount.textContent = String(roster.length);
+
+  roster.forEach((client) => {
+    const canKick = isHost && !client.isHost && client.id !== myPeerId;
+    const pill = document.createElement("div");
+    pill.className = "client-pill" + (client.id === myPeerId ? " is-you" : "") + (canKick ? " kickable" : "");
+    const icon = getDeviceIcon(client.device);
+    const youTag = client.id === myPeerId ? '<span class="client-tag">You</span>' : "";
+    const hostTag = client.isHost ? '<span class="client-tag host">Host</span>' : "";
+    const kickTag = canKick ? '<span class="client-tag kick">Kick</span>' : "";
+    pill.innerHTML = `<span class="client-dot"></span><span>${icon} ${escapeHtml(client.device)}</span>${youTag}${hostTag}${kickTag}`;
+    if (canKick) {
+      pill.title = "Click to disconnect this device";
+      pill.addEventListener("click", () => kickPeer(client.id, client.device));
+    }
+    clientsList.appendChild(pill);
+  });
+
+  if (roster.length > 0) clientsCard.classList.remove("hidden");
+}
+
+function getHostRoster() {
+  const seen = new Set([myPeerId]);
+  const roster = [{ id: myPeerId, device: getDeviceLabel(), isHost: true }];
+  hostConns.forEach((c) => {
+    const isAlive = c.open && (!c.dataChannel || c.dataChannel.readyState === "open");
+    if (isAlive && !seen.has(c.peer)) {
+      seen.add(c.peer);
+      roster.push({ id: c.peer, device: c.metadata?.device || "Peer Device", isHost: false });
     }
   });
   return roster;
 }
 
-async function broadcastRoster() {
+async function syncConnectedPeers() {
   if (!isHost) return;
+  const before = hostConns.length;
+  hostConns = hostConns.filter((c) => {
+    const alive = c.open || c.dataChannel?.readyState === "open" || c.dataChannel?.readyState === "connecting";
+    if (!alive) closePeerCall(c.peer);
+    return alive;
+  });
   const roster = getHostRoster();
+  const activeCount = roster.length - 1;
+  setStatus(
+    activeCount > 0 ? `${activeCount} device(s) connected` : "Waiting for scan...",
+    activeCount > 0 ? "online" : "waiting"
+  );
+  if (activeCount > 0) disconnectBtn.classList.remove("hidden");
+  else disconnectBtn.classList.add("hidden");
+
   renderClientsList(roster);
-  const active = hostConns.filter((c) => c.open);
-  if (active.length) {
+  if (activeCount > 0 || before !== hostConns.length) {
     await sendEncryptedJSON({ type: "clients-update", clients: roster });
   }
 }
 
-function formatBytes(bytes) {
-  if (bytes < 1024) return bytes + " B";
-  if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + " KB";
-  if (bytes < 1024 * 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(2) + " MB";
-  return (bytes / (1024 * 1024 * 1024)).toFixed(2) + " GB";
+function startLivenessLoop() {
+  if (livenessTimer) clearInterval(livenessTimer);
+  livenessTimer = setInterval(async () => {
+    if (!isHost) return;
+    if (hostConns.length > 0) {
+      await syncConnectedPeers();
+    }
+  }, LIVENESS_INTERVAL_MS);
 }
 
-function hasActiveConnection() {
-  if (isHost) return hostConns.some((c) => c.open);
-  return Boolean(conn && conn.open);
+async function kickPeer(peerId, label) {
+  const target = hostConns.find((c) => c.peer === peerId);
+  if (!target) return;
+  closePeerCall(peerId);
+  await sendEncryptedTo(target, { type: "system", text: "Disconnected by host." });
+  target.close();
+  hostConns = hostConns.filter((c) => c !== target);
+  addSystemNotice(`Removed ${label} from room.`);
+  await syncConnectedPeers();
 }
 
-function getPrimaryPeerId() {
-  if (isHost) {
-    const active = hostConns.find((c) => c.open);
-    return active ? active.peer : null;
-  }
-  return conn && conn.open ? conn.peer : null;
-}
-
-// Fast native backpressure using bufferedamountlow event
+// Per-peer backpressure
 function waitForBuffer(c) {
   const dc = c?.dataChannel;
   if (!c || !c.open || !dc || dc.bufferedAmount <= BUFFER_HIGH_WATER) {
@@ -257,6 +416,7 @@ function waitForBuffer(c) {
   });
 }
 
+// Theme, WakeLock, Disconnect, Reconnect
 themeBtn.addEventListener("click", () => {
   const html = document.documentElement;
   const next = html.getAttribute("data-theme") === "dark" ? "light" : "dark";
@@ -265,10 +425,7 @@ themeBtn.addEventListener("click", () => {
 });
 
 wakeLockBtn.addEventListener("click", async () => {
-  if (!("wakeLock" in navigator)) {
-    alert("Screen Wake Lock is not supported on this browser.");
-    return;
-  }
+  if (!("wakeLock" in navigator)) return alert("Wake Lock not supported.");
   try {
     if (wakeLock) {
       await wakeLock.release();
@@ -277,13 +434,18 @@ wakeLockBtn.addEventListener("click", async () => {
     } else {
       wakeLock = await navigator.wakeLock.request("screen");
       wakeLockBtn.textContent = "⚡ Wake On";
-      wakeLock.addEventListener("release", () => {
-        wakeLockBtn.textContent = "⚡ Wake Off";
-      });
+      wakeLock.addEventListener("release", () => { wakeLockBtn.textContent = "⚡ Wake Off"; });
     }
   } catch (err) {
     console.warn("Wake Lock error:", err);
   }
+});
+
+reconnectBtn.addEventListener("click", () => {
+  if (!peer) return;
+  reconnectAttempts = 0;
+  setStatus("Reconnecting signaling...", "waiting");
+  peer.reconnect();
 });
 
 disconnectBtn.addEventListener("click", () => {
@@ -303,139 +465,104 @@ disconnectBtn.addEventListener("click", () => {
   disconnectBtn.classList.add("hidden");
 });
 
-// =========================================
-// End-to-End AES-256-GCM Binary Encryption
-// Packet format: [1 byte type (0=JSON, 1=FILE_CHUNK)] [12 byte IV] [ciphertext...]
-// Zero Base64 bloat!
-// =========================================
-const PACKET_JSON = 0;
-const PACKET_CHUNK = 1;
-
-function bytesToBase64Url(bytes) {
-  let binary = "";
-  const arr = new Uint8Array(bytes);
-  for (let i = 0; i < arr.length; i++) binary += String.fromCharCode(arr[i]);
-  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
-
-function base64UrlToBytes(b64) {
-  const pad = "=".repeat((4 - (b64.length % 4)) % 4);
-  const std = (b64 + pad).replace(/-/g, "+").replace(/_/g, "/");
-  const binary = atob(std);
-  const out = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
-  return out;
-}
-
-async function generateKey() {
-  const raw = crypto.getRandomValues(new Uint8Array(32));
-  const key = await crypto.subtle.importKey("raw", raw, "AES-GCM", false, ["encrypt", "decrypt"]);
-  return { key, b64: bytesToBase64Url(raw) };
-}
-
-async function importKey(b64) {
-  const raw = base64UrlToBytes(b64);
-  return crypto.subtle.importKey("raw", raw, "AES-GCM", false, ["encrypt", "decrypt"]);
-}
-
+// Worker-backed AES-GCM (AAD) + SHA-256
 async function packEncrypted(typeByte, plainBuffer) {
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const cipher = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, cryptoKey, plainBuffer);
-  const packet = new Uint8Array(1 + 12 + cipher.byteLength);
-  packet[0] = typeByte;
-  packet.set(iv, 1);
-  packet.set(new Uint8Array(cipher), 13);
-  return packet.buffer;
+  const res = await callWorker({ op: "encrypt", typeByte, plainBuffer }, [plainBuffer]);
+  return res.packet;
 }
 
 async function unpackEncrypted(rawPacket) {
-  const bytes = rawPacket instanceof ArrayBuffer
-    ? new Uint8Array(rawPacket)
-    : new Uint8Array(rawPacket.buffer, rawPacket.byteOffset, rawPacket.byteLength);
-  const typeByte = bytes[0];
-  const iv = bytes.subarray(1, 13);
-  const cipher = bytes.subarray(13);
-  const plainBuffer = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, cryptoKey, cipher);
-  return { typeByte, plainBuffer };
+  const buf = rawPacket instanceof ArrayBuffer
+    ? rawPacket
+    : rawPacket.buffer.slice(rawPacket.byteOffset, rawPacket.byteOffset + rawPacket.byteLength);
+  return callWorker({ op: "decrypt", rawPacket: buf }, [buf]);
+}
+
+async function computeSha256Hex(buffer) {
+  const copy = buffer.slice(0);
+  const res = await callWorker({ op: "sha256", buffer: copy }, [copy]);
+  return res.hex;
 }
 
 async function sendEncryptedTo(targetConn, obj) {
   if (!targetConn || !targetConn.open) return false;
   const encoded = new TextEncoder().encode(JSON.stringify(obj));
-  const packet = await packEncrypted(PACKET_JSON, encoded);
+  const packet = await packEncrypted(PACKET_JSON, encoded.buffer);
   targetConn.send(packet);
   return true;
 }
 
 async function sendEncryptedJSON(obj) {
   const encoded = new TextEncoder().encode(JSON.stringify(obj));
-  const packet = await packEncrypted(PACKET_JSON, encoded);
-
+  const packet = await packEncrypted(PACKET_JSON, encoded.buffer);
   if (isHost) {
     const active = hostConns.filter((c) => c.open);
     if (!active.length) return false;
     active.forEach((c) => c.send(packet));
     return true;
-  } else {
-    if (!conn || !conn.open) {
-      alert("Not connected to host yet.");
-      return false;
-    }
-    conn.send(packet);
-    return true;
   }
+  if (!conn || !conn.open) {
+    alert("Not connected to host yet.");
+    return false;
+  }
+  conn.send(packet);
+  return true;
 }
 
-async function sendEncryptedBinaryChunk(id, chunkBuffer) {
+async function sendEncryptedBinaryChunk(id, chunkBuffer, targetConns) {
   const idBytes = new TextEncoder().encode(id);
   const combined = new Uint8Array(1 + idBytes.byteLength + chunkBuffer.byteLength);
   combined[0] = idBytes.byteLength;
   combined.set(idBytes, 1);
   combined.set(new Uint8Array(chunkBuffer), 1 + idBytes.byteLength);
-
-  const packet = await packEncrypted(PACKET_CHUNK, combined);
-
-  if (isHost) {
-    const active = hostConns.filter((c) => c.open);
-    active.forEach((c) => c.send(packet));
-  } else if (conn && conn.open) {
-    conn.send(packet);
-  }
+  const packet = await packEncrypted(PACKET_CHUNK, combined.buffer);
+  targetConns.forEach((c) => {
+    if (c.open) c.send(packet);
+  });
 }
 
-// =========================================
-// Room Setup & QR Code
-// =========================================
+// Room & QR
 function parseHash() {
-  const hash = location.hash.slice(1);
-  const params = new URLSearchParams(hash);
+  const params = new URLSearchParams(location.hash.slice(1));
   return { room: params.get("room"), key: params.get("key") };
 }
 
 function renderQR(url) {
   qrcodeEl.innerHTML = "";
-  new QRCode(qrcodeEl, {
-    text: url,
-    width: 156,
-    height: 156,
-    correctLevel: QRCode.CorrectLevel.M,
+  if (typeof QRCode === "undefined") return;
+  new QRCode(qrcodeEl, { text: url, width: 156, height: 156, correctLevel: QRCode.CorrectLevel.M });
+}
+
+function wirePeerLifecycle() {
+  peer.on("disconnected", () => {
+    reconnectBtn.classList.remove("hidden");
+    if (reconnectAttempts < MAX_RECONNECT_ATTEMPTS) {
+      reconnectAttempts += 1;
+      setStatus(`Signaling lost (retry ${reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS})`, "waiting");
+      setTimeout(() => peer && !peer.destroyed && peer.reconnect(), 1200 * reconnectAttempts);
+    } else {
+      setStatus("Signaling offline", "error");
+    }
   });
 }
 
 async function initSession() {
+  await initServiceWorker();
   const parsed = parseHash();
   if (parsed.room && parsed.key) {
     isHost = false;
     roomId = parsed.room;
     keyBase64 = parsed.key;
-    cryptoKey = await importKey(keyBase64);
+    await callWorker({ op: "init", roomId, keyBase64 });
     setupJoiner();
   } else {
     isHost = true;
     roomId = "pd-" + Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
-    const generated = await generateKey();
-    cryptoKey = generated.key;
-    keyBase64 = generated.b64;
+    const raw = crypto.getRandomValues(new Uint8Array(32));
+    let bin = "";
+    for (let i = 0; i < raw.length; i++) bin += String.fromCharCode(raw[i]);
+    keyBase64 = btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    await callWorker({ op: "init", roomId, keyBase64 });
 
     const url = `${location.origin}${location.pathname}#room=${roomId}&key=${keyBase64}`;
     shareUrlInput.value = url;
@@ -446,20 +573,22 @@ async function initSession() {
 
 function setupHost() {
   if (peer) peer.destroy();
+  reconnectAttempts = 0;
   setStatus("Waiting for scan...", "waiting");
   peer = new Peer(roomId, peerConfig);
+  wirePeerLifecycle();
 
   peer.on("open", (id) => {
     myPeerId = id;
+    reconnectBtn.classList.add("hidden");
     setStatus("Ready — Scan QR", "waiting");
     renderClientsList(getHostRoster());
+    startLivenessLoop();
   });
 
   peer.on("connection", (incoming) => {
-    pendingConn = incoming;
-    const label = incoming.metadata?.device || "Unknown Device";
-    approvalText.textContent = `"${label}" wants to join your encrypted room.`;
-    approvalBanner.classList.remove("hidden");
+    pendingQueue.push(incoming);
+    pumpApprovalQueue();
   });
 
   peer.on("call", (call) => {
@@ -473,33 +602,21 @@ function setupHost() {
   });
 }
 
-approveBtn.addEventListener("click", () => {
-  if (!pendingConn) return;
-  approvalBanner.classList.add("hidden");
-  const newConn = pendingConn;
-  pendingConn = null;
-  hostConns.push(newConn);
-  bindConnection(newConn);
-});
-
-rejectBtn.addEventListener("click", () => {
-  if (pendingConn) pendingConn.close();
-  pendingConn = null;
-  approvalBanner.classList.add("hidden");
-});
-
 function setupJoiner() {
   if (peer) peer.destroy();
   pairCard.classList.add("hidden");
+  reconnectAttempts = 0;
   setStatus("Connecting...", "waiting");
   peer = new Peer(peerConfig);
+  wirePeerLifecycle();
 
   peer.on("open", (id) => {
     myPeerId = id;
+    reconnectBtn.classList.add("hidden");
     conn = peer.connect(roomId, {
       reliable: true,
       serialization: "binary",
-      metadata: { device: getDeviceLabel() },
+      metadata: { device: getDeviceLabel(), viaManualLink: Boolean(location.hash) },
     });
     bindConnection(conn);
   });
@@ -519,14 +636,15 @@ function setupJoiner() {
 function bindConnection(c) {
   c.on("open", async () => {
     if (isHost) {
-      const count = hostConns.filter((x) => x.open).length;
-      setStatus(`${count} device(s) connected`, "online");
       await sendEncryptedTo(c, { type: "system", text: `Connected to ${getDeviceLabel()}` });
-      await broadcastRoster();
+      await syncConnectedPeers();
+      // If a screen/video stream is already active, immediately call the late joiner
+      if (localStream) {
+        callPeerWithStream(c.peer, localStream);
+      }
     } else {
       setStatus("Connected (E2E Encrypted)", "online");
       pairCard.classList.add("hidden");
-      // Request latest connected devices list from host in case broadcast arrived early
       await sendEncryptedJSON({ type: "request-roster" });
     }
     disconnectBtn.classList.remove("hidden");
@@ -534,15 +652,11 @@ function bindConnection(c) {
   });
 
   c.on("data", async (rawPacket) => {
-    // If we are the host (PC), relay raw encrypted binary packet to all OTHER devices
     if (isHost) {
       hostConns.forEach((other) => {
-        if (other !== c && other.open) {
-          other.send(rawPacket);
-        }
+        if (other !== c && other.open) other.send(rawPacket);
       });
     }
-
     try {
       const { typeByte, plainBuffer } = await unpackEncrypted(rawPacket);
       if (typeByte === PACKET_JSON) {
@@ -552,20 +666,15 @@ function bindConnection(c) {
         await handleIncomingBinaryChunk(plainBuffer);
       }
     } catch (e) {
-      console.error("Decryption failed:", e);
+      console.error("Decrypt failed:", e);
     }
   });
 
   c.on("close", async () => {
+    closePeerCall(c.peer);
     if (isHost) {
       hostConns = hostConns.filter((other) => other !== c);
-      const count = hostConns.filter((x) => x.open).length;
-      setStatus(
-        count ? `${count} device(s) connected` : "Waiting for scan...",
-        count ? "online" : "waiting"
-      );
-      if (!count) disconnectBtn.classList.add("hidden");
-      await broadcastRoster();
+      await syncConnectedPeers();
     } else {
       setStatus("Disconnected", "error");
       pairCard.classList.remove("hidden");
@@ -576,9 +685,9 @@ function bindConnection(c) {
   });
 }
 
-// URL & Manual Join Controls
 copyUrlBtn.addEventListener("click", async () => {
   await navigator.clipboard.writeText(shareUrlInput.value);
+  qrShared = true;
   copyUrlBtn.textContent = "Copied!";
   setTimeout(() => (copyUrlBtn.textContent = "Copy Link"), 1500);
 });
@@ -590,90 +699,124 @@ newRoomBtn.addEventListener("click", () => {
 
 manualJoinBtn.addEventListener("click", () => {
   const val = manualLinkInput.value.trim();
-  if (!val) return;
   const idx = val.indexOf("#");
   if (idx !== -1) {
     location.hash = val.slice(idx);
     location.reload();
   } else {
-    alert("Invalid link. Make sure it includes #room=...&key=...");
+    alert("Invalid link. Include #room=...&key=...");
   }
 });
 
-// =========================================
-// Messaging, Clipboard & Hybrid Raw Binary File Transfer
-// =========================================
+// Transfers + SHA-256 + Cancel + RAM/Disk Override
 async function handleIncomingMessage(msg) {
-  if (msg.type === "system") {
-    addSystemNotice(msg.text);
-  } else if (msg.type === "request-roster" && isHost) {
-    await broadcastRoster();
-  } else if (msg.type === "clients-update") {
-    renderClientsList(msg.clients || []);
-  } else if (msg.type === "text") {
-    addTextCard(msg.text, "received");
-  } else if (msg.type === "file-start") {
-    const useDisk = Boolean(msg.streamToDisk) && typeof window.streamSaver !== "undefined";
-    const progressEl = addFileProgressCard(
-      msg.id,
-      msg.name,
-      msg.size,
-      "received",
-      useDisk ? "disk" : "ram"
-    );
+  if (msg.type === "system") return addSystemNotice(msg.text);
+  if (msg.type === "request-roster" && isHost) return syncConnectedPeers();
+  if (msg.type === "clients-update") return renderClientsList(msg.clients || []);
+  if (msg.type === "text") return addTextCard(msg.text, "received");
+
+  if (msg.type === "file-cancel") {
+    const entry = incomingFiles[msg.id];
+    if (entry) {
+      entry.cancelled = true;
+      try { await entry.writer?.abort?.(); } catch {}
+      entry.chunks = [];
+      entry.card.classList.add("error");
+      entry.card.innerHTML = `<div class="item-meta"><span>Cancelled</span><span>${escapeHtml(entry.name)}</span></div>`;
+      delete incomingFiles[msg.id];
+    }
+    return;
+  }
+
+  if (msg.type === "file-start") {
+    const canStreamDisk = typeof window.streamSaver !== "undefined" && !isIOS;
+    const useDisk = Boolean(msg.streamToDisk) && canStreamDisk;
+    const ui = addFileProgressCard(msg.id, msg.name, msg.size, "received", useDisk ? "disk" : "ram", (id) => {
+      cancelIncomingFile(id);
+    });
+
+    const entry = {
+      id: msg.id,
+      mode: useDisk ? "disk" : "ram",
+      name: msg.name,
+      mime: msg.mime || "application/octet-stream",
+      size: msg.size,
+      writer: null,
+      chunks: [],
+      received: 0,
+      cancelled: false,
+      card: ui.card,
+      fill: ui.fill,
+      switchBtn: ui.switchBtn,
+    };
+    incomingFiles[msg.id] = entry;
 
     if (useDisk) {
       try {
-        const fileStream = window.streamSaver.createWriteStream(msg.name, { size: msg.size });
-        const writer = fileStream.getWriter();
-        incomingFiles[msg.id] = {
-          mode: "disk",
-          name: msg.name,
-          mime: msg.mime || "application/octet-stream",
-          size: msg.size,
-          writer,
-          received: 0,
-          card: progressEl.card,
-          fill: progressEl.fill,
-        };
-      } catch (err) {
-        console.warn("StreamSaver failed, falling back to RAM:", err);
-        incomingFiles[msg.id] = {
-          mode: "ram",
-          name: msg.name,
-          mime: msg.mime || "application/octet-stream",
-          size: msg.size,
-          chunks: [],
-          received: 0,
-          card: progressEl.card,
-          fill: progressEl.fill,
-        };
+        const stream = window.streamSaver.createWriteStream(msg.name, { size: msg.size });
+        entry.writer = stream.getWriter();
+      } catch {
+        entry.mode = "ram";
       }
-    } else {
-      incomingFiles[msg.id] = {
-        mode: "ram",
-        name: msg.name,
-        mime: msg.mime || "application/octet-stream",
-        size: msg.size,
-        chunks: [],
-        received: 0,
-        card: progressEl.card,
-        fill: progressEl.fill,
-      };
     }
-  } else if (msg.type === "file-end") {
+
+    if (ui.switchBtn) {
+      ui.switchBtn.addEventListener("click", async () => {
+        if (entry.mode === "disk" && entry.writer) {
+          try { await entry.writer.abort(); } catch {}
+          entry.writer = null;
+          entry.mode = "ram";
+          ui.switchBtn.textContent = "Switched to RAM";
+          ui.switchBtn.disabled = true;
+        }
+      });
+    }
+    return;
+  }
+
+  if (msg.type === "file-end") {
     const entry = incomingFiles[msg.id];
-    if (!entry) return;
+    if (!entry || entry.cancelled) return;
+    delete incomingFiles[msg.id];
+
+    if (entry.received !== msg.size) {
+      entry.card.classList.add("error");
+      entry.card.innerHTML = `<div class="item-meta"><span>Size mismatch</span><span>${formatBytes(entry.received)} / ${formatBytes(msg.size)}</span></div><div class="item-text"><strong>${escapeHtml(entry.name)}</strong></div>`;
+      return;
+    }
 
     if (entry.mode === "disk" && entry.writer) {
-      await entry.writer.close();
-      finalizeDiskFileCard(entry.card, entry.name, entry.size, "received");
-    } else {
-      const blob = new Blob(entry.chunks, { type: entry.mime });
-      finalizeFileCard(entry.card, entry.name, entry.mime, entry.size, blob, "received");
+      try {
+        await entry.writer.close();
+        finalizeDiskFileCard(entry.card, entry.name, entry.size, "received", msg.sha256);
+      } catch (err) {
+        entry.card.classList.add("error");
+        entry.card.innerHTML = `<div class="item-meta"><span>Disk write error</span><span>${escapeHtml(err.message || "close failed")}</span></div><div class="item-text"><strong>${escapeHtml(entry.name)}</strong></div>`;
+      }
+      return;
     }
-    delete incomingFiles[msg.id];
+
+    const blob = new Blob(entry.chunks, { type: entry.mime });
+    entry.chunks = [];
+    let verified = null;
+    if (msg.sha256) {
+      const actual = await computeSha256Hex(await blob.arrayBuffer());
+      verified = actual === msg.sha256;
+    }
+    finalizeFileCard(entry.card, entry.name, entry.mime, entry.size, blob, "received", verified);
   }
+}
+
+async function cancelIncomingFile(id) {
+  const entry = incomingFiles[id];
+  if (!entry) return;
+  entry.cancelled = true;
+  try { await entry.writer?.abort?.(); } catch {}
+  entry.chunks = [];
+  delete incomingFiles[id];
+  await sendEncryptedJSON({ type: "file-cancel", id });
+  entry.card.classList.add("error");
+  entry.card.innerHTML = `<div class="item-meta"><span>Cancelled</span><span>${escapeHtml(entry.name)}</span></div>`;
 }
 
 async function handleIncomingBinaryChunk(plainBuffer) {
@@ -683,7 +826,7 @@ async function handleIncomingBinaryChunk(plainBuffer) {
   const chunkBytes = bytes.subarray(1 + idLen);
 
   const entry = incomingFiles[id];
-  if (!entry) return;
+  if (!entry || entry.cancelled) return;
 
   entry.received += chunkBytes.byteLength;
   if (entry.mode === "disk" && entry.writer) {
@@ -691,18 +834,24 @@ async function handleIncomingBinaryChunk(plainBuffer) {
   } else {
     entry.chunks.push(new Uint8Array(chunkBytes));
   }
-
-  const pct = Math.min(100, Math.round((entry.received / entry.size) * 100));
-  entry.fill.style.width = pct + "%";
+  entry.fill.style.width = Math.min(100, Math.round((entry.received / entry.size) * 100)) + "%";
 }
 
-sendTextBtn.addEventListener("click", async () => {
+async function sendTextMessage() {
   const text = textInput.value.trim();
   if (!text) return;
   const ok = await sendEncryptedJSON({ type: "text", text });
   if (ok) {
     addTextCard(text, "sent");
     textInput.value = "";
+  }
+}
+
+sendTextBtn.addEventListener("click", sendTextMessage);
+textInput.addEventListener("keydown", (e) => {
+  if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+    e.preventDefault();
+    sendTextMessage();
   }
 });
 
@@ -713,27 +862,30 @@ pasteSendBtn.addEventListener("click", async () => {
     const ok = await sendEncryptedJSON({ type: "text", text });
     if (ok) addTextCard(text, "sent");
   } catch {
-    alert("Clipboard read blocked by browser. Paste into the box and tap Send.");
+    alert("Clipboard read blocked. Paste and tap Send.");
   }
 });
 
 async function sendFiles(files) {
   for (const file of files) {
-    if (!hasActiveConnection()) {
+    const activeConns = isHost ? hostConns.filter((c) => c.open) : (conn && conn.open ? [conn] : []);
+    if (!activeConns.length) {
       alert("Connect a device first before sending files.");
       return;
     }
 
-    const streamToDisk =
-      directDiskToggle.checked && file.size > LARGE_FILE_THRESHOLD;
+    const streamToDisk = directDiskToggle.checked && file.size > LARGE_FILE_THRESHOLD && !isIOS;
     const id = "f-" + Math.random().toString(36).slice(2, 9);
-    const { card, fill } = addFileProgressCard(
-      id,
-      file.name,
-      file.size,
-      "sent",
-      streamToDisk ? "disk" : "ram"
-    );
+    const state = { cancelled: false };
+    activeTransfers.set(id, state);
+
+    const ui = addFileProgressCard(id, file.name, file.size, "sent", streamToDisk ? "disk" : "ram", async (tid) => {
+      const st = activeTransfers.get(tid);
+      if (st) st.cancelled = true;
+      await sendEncryptedJSON({ type: "file-cancel", id: tid });
+      ui.card.classList.add("error");
+      ui.card.innerHTML = `<div class="item-meta"><span>Cancelled</span><span>${escapeHtml(file.name)}</span></div>`;
+    });
 
     await sendEncryptedJSON({
       type: "file-start",
@@ -745,27 +897,36 @@ async function sendFiles(files) {
     });
 
     let offset = 0;
-    while (offset < file.size) {
-      const activeConns = isHost ? hostConns.filter((c) => c.open) : [conn];
-      for (const c of activeConns) {
-        await waitForBuffer(c);
-      }
+    let nextChunkPromise = offset < file.size ? file.slice(0, CHUNK_SIZE).arrayBuffer() : null;
 
-      const slice = file.slice(offset, offset + CHUNK_SIZE);
-      const chunkBuf = await slice.arrayBuffer();
-      await sendEncryptedBinaryChunk(id, chunkBuf);
+    while (offset < file.size && !state.cancelled) {
+      const targets = isHost ? hostConns.filter((c) => c.open) : (conn && conn.open ? [conn] : []);
+      if (!targets.length) break;
+      await Promise.all(targets.map((c) => waitForBuffer(c)));
 
+      const chunkBuf = await nextChunkPromise;
       offset += chunkBuf.byteLength;
-      const pct = Math.min(100, Math.round((offset / file.size) * 100));
-      fill.style.width = pct + "%";
+      nextChunkPromise = offset < file.size
+        ? file.slice(offset, offset + CHUNK_SIZE).arrayBuffer()
+        : null;
+
+      await sendEncryptedBinaryChunk(id, chunkBuf, targets);
+      ui.fill.style.width = Math.min(100, Math.round((offset / file.size) * 100)) + "%";
     }
 
-    await sendEncryptedJSON({ type: "file-end", id });
+    activeTransfers.delete(id);
+    if (state.cancelled) continue;
 
+    let sha256 = null;
+    if (file.size <= 250 * 1024 * 1024) {
+      sha256 = await computeSha256Hex(await file.arrayBuffer());
+    }
+
+    await sendEncryptedJSON({ type: "file-end", id, size: file.size, sha256 });
     if (streamToDisk) {
-      finalizeDiskFileCard(card, file.name, file.size, "sent");
+      finalizeDiskFileCard(ui.card, file.name, file.size, "sent", sha256);
     } else {
-      finalizeFileCard(card, file.name, file.type, file.size, file, "sent");
+      finalizeFileCard(ui.card, file.name, file.type, file.size, file, "sent", null);
     }
   }
 }
@@ -775,94 +936,144 @@ fileInput.addEventListener("change", (e) => {
   e.target.value = "";
 });
 
-// Drag & Drop
 ["dragenter", "dragover"].forEach((evt) => {
-  dropZone.addEventListener(evt, (e) => {
-    e.preventDefault();
-    dropZone.classList.add("dragover");
-  });
+  dropZone.addEventListener(evt, (e) => { e.preventDefault(); dropZone.classList.add("dragover"); });
 });
 ["dragleave", "drop"].forEach((evt) => {
-  dropZone.addEventListener(evt, (e) => {
-    e.preventDefault();
-    dropZone.classList.remove("dragover");
-  });
+  dropZone.addEventListener(evt, (e) => { e.preventDefault(); dropZone.classList.remove("dragover"); });
 });
 dropZone.addEventListener("drop", (e) => {
   if (e.dataTransfer.files.length) sendFiles(e.dataTransfer.files);
 });
 
 // =========================================
-// Live Video File Streaming (with iOS Fallback) & Screen Sharing
+// Multi-Peer Streaming Fan-Out + VP9 Preference + Bitrate Cap
 // =========================================
+function getActivePeerIds() {
+  if (isHost) {
+    return hostConns.filter((c) => c.open).map((c) => c.peer);
+  }
+  return conn && conn.open ? [conn.peer] : [];
+}
+
+function preferCodec(pc, mimeType = "video/VP9") {
+  try {
+    if (!pc || typeof RTCRtpSender === "undefined" || !RTCRtpSender.getCapabilities) return;
+    const caps = RTCRtpSender.getCapabilities("video");
+    if (!caps || !caps.codecs) return;
+    const preferred = caps.codecs.filter((c) => c.mimeType.toLowerCase() === mimeType.toLowerCase());
+    const fallbacks = caps.codecs.filter((c) => c.mimeType.toLowerCase() !== mimeType.toLowerCase());
+    if (!preferred.length) return;
+    pc.getTransceivers().forEach((t) => {
+      if (t.sender?.track?.kind === "video" && typeof t.setCodecPreferences === "function") {
+        t.setCodecPreferences([...preferred, ...fallbacks]);
+      }
+    });
+  } catch (err) {
+    console.warn("VP9 codec preference skipped:", err);
+  }
+}
+
+function applyVideoSenderTuning(pc, maxBitrate = SCREEN_MAX_BITRATE) {
+  try {
+    const sender = pc?.getSenders?.().find((s) => s.track?.kind === "video");
+    if (!sender) return;
+    const params = sender.getParameters();
+    if (!params.encodings || !params.encodings.length) params.encodings = [{}];
+    params.encodings[0].maxBitrate = maxBitrate;
+    params.degradationPreference = "maintain-resolution";
+    sender.setParameters(params).catch(() => {});
+  } catch {}
+}
+
+function callPeerWithStream(peerId, stream) {
+  if (!peer || !peerId || !stream) return;
+  closePeerCall(peerId);
+  const call = peer.call(peerId, stream);
+  if (!call) return;
+  peerCalls.set(peerId, call);
+
+  const pc = call.peerConnection;
+  if (pc) {
+    preferCodec(pc, "video/VP9");
+    pc.addEventListener("connectionstatechange", () => {
+      if (pc.connectionState === "connected") {
+        applyVideoSenderTuning(pc, SCREEN_MAX_BITRATE);
+      }
+    });
+    // Also apply immediately in case sender is already ready
+    setTimeout(() => applyVideoSenderTuning(pc, SCREEN_MAX_BITRATE), 300);
+  }
+
+  call.on("close", () => {
+    if (peerCalls.get(peerId) === call) peerCalls.delete(peerId);
+  });
+}
+
+function broadcastStreamToAllPeers(stream) {
+  const targets = getActivePeerIds();
+  targets.forEach((pid) => callPeerWithStream(pid, stream));
+}
+
+function closePeerCall(peerId) {
+  const existing = peerCalls.get(peerId);
+  if (existing) {
+    try { existing.close(); } catch {}
+    peerCalls.delete(peerId);
+  }
+}
+
 streamFileInput.addEventListener("change", (e) => {
   const file = e.target.files[0];
-  const targetPeerId = getPrimaryPeerId();
-  if (!file || !targetPeerId) return;
-
-  const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent);
-  const canCapture =
-    typeof localVideo.captureStream === "function" ||
-    typeof localVideo.mozCaptureStream === "function";
-
+  const targets = getActivePeerIds();
+  if (!file || !targets.length) return;
+  const canCapture = typeof localVideo.captureStream === "function" || typeof localVideo.mozCaptureStream === "function";
   if (isIOS || !canCapture) {
     addSystemNotice("iOS Safari doesn't support live file streaming—sending file instead.");
     sendFiles([file]);
     e.target.value = "";
     return;
   }
-
   stopActiveStream();
-  const url = URL.createObjectURL(file);
+  const url = trackObjectUrl(URL.createObjectURL(file));
   localVideo.src = url;
   localVideo.classList.remove("hidden");
   remoteVideo.classList.add("hidden");
-  streamTitle.textContent = `Streaming: ${file.name}`;
+  streamTitle.textContent = `Streaming (VP9): ${file.name}`;
   streamSection.classList.remove("hidden");
-
   localVideo.onloadedmetadata = () => {
     localVideo.play().then(() => {
-      const stream = localVideo.captureStream
-        ? localVideo.captureStream()
-        : localVideo.mozCaptureStream();
-
-      if (!stream || stream.getVideoTracks().length === 0) {
-        addSystemNotice("Live stream unavailable for this format—sending file instead.");
-        stopActiveStream();
-        sendFiles([file]);
-        return;
-      }
-
+      const stream = localVideo.captureStream ? localVideo.captureStream() : localVideo.mozCaptureStream();
       localStream = stream;
-      currentCall = peer.call(targetPeerId, stream);
-    }).catch(() => {
-      alert("Tap play on the local video preview to start streaming.");
-    });
+      broadcastStreamToAllPeers(stream);
+    }).catch(() => {});
   };
-
   e.target.value = "";
 });
 
 shareScreenBtn.addEventListener("click", async () => {
-  const targetPeerId = getPrimaryPeerId();
-  if (!targetPeerId) return alert("Connect a device first.");
-  if (!navigator.mediaDevices?.getDisplayMedia) {
-    return alert("Screen sharing is not supported on this mobile browser.");
-  }
+  const targets = getActivePeerIds();
+  if (!targets.length) return alert("Connect a device first.");
+  if (!navigator.mediaDevices?.getDisplayMedia) return alert("Screen sharing not supported.");
   try {
     stopActiveStream();
-    const stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+    const stream = await navigator.mediaDevices.getDisplayMedia({
+      video: { width: { ideal: 1280, max: 1920 }, height: { ideal: 720, max: 1080 }, frameRate: { ideal: 15, max: 30 } },
+      audio: true,
+    });
+    const videoTrack = stream.getVideoTracks()[0];
+    if (videoTrack && "contentHint" in videoTrack) {
+      videoTrack.contentHint = "detail";
+    }
     localStream = stream;
     localVideo.srcObject = stream;
     localVideo.classList.remove("hidden");
     remoteVideo.classList.add("hidden");
-    streamTitle.textContent = "Sharing Your Screen";
+    streamTitle.textContent = `Sharing Screen (VP9 • ${targets.length} peer${targets.length > 1 ? "s" : ""})`;
     streamSection.classList.remove("hidden");
-    currentCall = peer.call(targetPeerId, stream);
-    stream.getVideoTracks()[0].addEventListener("ended", stopActiveStream);
-  } catch (err) {
-    console.warn("Screen share canceled:", err);
-  }
+    broadcastStreamToAllPeers(stream);
+    videoTrack.addEventListener("ended", stopActiveStream);
+  } catch {}
 });
 
 function attachRemoteStream(call, title) {
@@ -873,47 +1084,26 @@ function attachRemoteStream(call, title) {
     localVideo.classList.add("hidden");
     streamTitle.textContent = title;
     streamSection.classList.remove("hidden");
-    remoteVideo.play().catch((err) => {
-      console.warn("Autoplay blocked, user can tap play:", err);
-    });
+    remoteVideo.play().catch(() => {});
   });
   call.on("close", stopActiveStream);
 }
 
 function stopActiveStream() {
-  if (currentCall) {
-    currentCall.close();
-    currentCall = null;
-  }
-  if (localStream) {
-    localStream.getTracks().forEach((t) => t.stop());
-    localStream = null;
-  }
+  if (currentCall) { currentCall.close(); currentCall = null; }
+  peerCalls.forEach((call) => { try { call.close(); } catch {} });
+  peerCalls.clear();
+  if (localStream) { localStream.getTracks().forEach((t) => t.stop()); localStream = null; }
+  if (localVideo.src) releaseObjectUrl(localVideo.src);
   remoteVideo.srcObject = null;
   localVideo.srcObject = null;
   localVideo.src = "";
   streamSection.classList.add("hidden");
 }
-
 closeStreamBtn.addEventListener("click", stopActiveStream);
 
-// =========================================
-// Feed UI Rendering
-// =========================================
-function hideEmpty() {
-  emptyState.classList.add("hidden");
-}
-
-function escapeHtml(str) {
-  return str.replace(/[&<>"']/g, (m) => ({
-    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
-  }[m]));
-}
-
-function linkify(text) {
-  const escaped = escapeHtml(text);
-  return escaped.replace(/(https?:\/\/[^\s]+)/g, '<a href="$1" target="_blank" rel="noopener noreferrer">$1</a>');
-}
+// Feed UI + RAM Release
+function hideEmpty() { emptyState.classList.add("hidden"); }
 
 function addSystemNotice(text) {
   hideEmpty();
@@ -929,16 +1119,10 @@ function addTextCard(text, direction) {
   const item = document.createElement("div");
   item.className = `item ${direction}`;
   const time = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-
   item.innerHTML = `
-    <div class="item-meta">
-      <span>${direction === "sent" ? "You" : "Peer"}</span>
-      <span>${time}</span>
-    </div>
+    <div class="item-meta"><span>${direction === "sent" ? "You" : "Peer"}</span><span>${time}</span></div>
     <div class="item-text">${linkify(text)}</div>
-    <div class="item-actions">
-      <button class="btn secondary small copy-btn">Copy</button>
-    </div>
+    <div class="item-actions"><button class="btn secondary small copy-btn">Copy</button></div>
   `;
   item.querySelector(".copy-btn").addEventListener("click", async (e) => {
     await navigator.clipboard.writeText(text);
@@ -948,69 +1132,82 @@ function addTextCard(text, direction) {
   feed.prepend(item);
 }
 
-function addFileProgressCard(id, name, size, direction, mode = "ram") {
+function addFileProgressCard(id, name, size, direction, mode, onCancel) {
   hideEmpty();
   const item = document.createElement("div");
   item.className = `item ${direction}`;
-  const modeLabel = mode === "disk" ? " • Disk Stream" : " • In RAM";
+  const canSwitch = direction === "received" && mode === "disk";
   item.innerHTML = `
     <div class="item-meta">
-      <span>${direction === "sent" ? "Sending" : "Receiving"} file${modeLabel}</span>
+      <span>${direction === "sent" ? "Sending" : "Receiving"} • ${mode.toUpperCase()}</span>
       <span>${formatBytes(size)}</span>
     </div>
     <div class="item-text"><strong>${escapeHtml(name)}</strong></div>
     <div class="progress-bar"><div class="progress-fill"></div></div>
+    <div class="item-actions">
+      ${canSwitch ? '<button class="btn ghost small switch-ram-btn">Use RAM Instead</button>' : ""}
+      <button class="btn danger small cancel-btn">Cancel</button>
+    </div>
   `;
+  item.querySelector(".cancel-btn").addEventListener("click", () => onCancel(id));
   feed.prepend(item);
-  return { card: item, fill: item.querySelector(".progress-fill") };
+  return {
+    card: item,
+    fill: item.querySelector(".progress-fill"),
+    switchBtn: item.querySelector(".switch-ram-btn"),
+  };
 }
 
-function finalizeFileCard(card, name, mime, size, blob, direction) {
-  const url = URL.createObjectURL(blob);
+function finalizeFileCard(card, name, mime, size, blob, direction, verified) {
+  const url = trackObjectUrl(URL.createObjectURL(blob));
   const time = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  const badge = verified === true ? " • SHA-256 OK" : verified === false ? " • SHA-256 MISMATCH" : "";
 
   let preview = "";
-  if (mime.startsWith("video/")) {
-    preview = `<video src="${url}" controls playsinline></video>`;
-  } else if (mime.startsWith("image/")) {
-    preview = `<img src="${url}" alt="${escapeHtml(name)}" />`;
-  } else if (mime.startsWith("audio/")) {
-    preview = `<audio src="${url}" controls></audio>`;
-  }
+  if (mime.startsWith("video/")) preview = `<video src="${url}" controls playsinline></video>`;
+  else if (mime.startsWith("image/")) preview = `<img src="${url}" alt="${escapeHtml(name)}" />`;
+  else if (mime.startsWith("audio/")) preview = `<audio src="${url}" controls></audio>`;
 
   card.innerHTML = `
     <div class="item-meta">
-      <span>${direction === "sent" ? "Sent" : "Received"} • ${formatBytes(size)} (In RAM)</span>
+      <span>${direction === "sent" ? "Sent" : "Received"} • ${formatBytes(size)} (RAM)${badge}</span>
       <span>${time}</span>
     </div>
     <div class="item-text"><strong>${escapeHtml(name)}</strong></div>
-    ${preview}
+    <div class="preview-wrap">${preview}</div>
     <div class="item-actions">
       <a class="btn primary small" href="${url}" download="${escapeHtml(name)}">Download</a>
+      ${preview ? '<button class="btn ghost small unload-btn">Release RAM</button>' : ""}
     </div>
   `;
+  const unloadBtn = card.querySelector(".unload-btn");
+  if (unloadBtn) {
+    unloadBtn.addEventListener("click", () => {
+      const wrap = card.querySelector(".preview-wrap");
+      if (wrap) wrap.innerHTML = "";
+      releaseObjectUrl(url);
+      unloadBtn.remove();
+    });
+  }
 }
 
-function finalizeDiskFileCard(card, name, size, direction) {
+function finalizeDiskFileCard(card, name, size, direction, sha256) {
   const time = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-  const note = direction === "sent"
-    ? "Streamed directly from disk (zero full-file RAM used)."
-    : "Saved directly to your device's Downloads folder (zero full-file RAM used).";
   card.innerHTML = `
     <div class="item-meta">
-      <span>${direction === "sent" ? "Sent" : "Received"} • ${formatBytes(size)} (Disk Stream)</span>
+      <span>${direction === "sent" ? "Sent" : "Received"} • ${formatBytes(size)} (Disk)</span>
       <span>${time}</span>
     </div>
     <div class="item-text"><strong>${escapeHtml(name)}</strong></div>
-    <div class="small muted">${note}</div>
+    <div class="small muted">${sha256 ? `SHA-256: ${sha256.slice(0, 16)}…` : "Streamed directly to/from disk."}</div>
   `;
 }
 
 clearFeedBtn.addEventListener("click", () => {
+  releaseAllObjectUrls();
   feed.innerHTML = "";
   feed.appendChild(emptyState);
   emptyState.classList.remove("hidden");
 });
 
-// Boot
 initSession();
