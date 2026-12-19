@@ -1,6 +1,6 @@
 // =========================================
-// PeerDrop v5.4 — Deep Zenith Theme, Focused Core,
-// Auto Wake-Lock Recovery, Multi-Peer VP9 Screen Share
+// PeerDrop v5.5 — Hero Top-Right Scan QR, Live MB/s + ETA Indicator,
+// No Double File-Read Stall, Deep Zenith Theme
 // =========================================
 
 const CHUNK_SIZE = 128 * 1024;
@@ -10,6 +10,7 @@ const LARGE_FILE_THRESHOLD = 100 * 1024 * 1024;
 const MAX_RECONNECT_ATTEMPTS = 4;
 const LIVENESS_INTERVAL_MS = 12000;
 const SCREEN_MAX_BITRATE = 1_500_000;
+const SPEED_UPDATE_INTERVAL_MS = 400;
 const PACKET_JSON = 0;
 const PACKET_CHUNK = 1;
 
@@ -44,7 +45,7 @@ const activeTransfers = new Map();
 
 function ensureWorker() {
   if (worker) return worker;
-  worker = new Worker("crypto-worker.js?v=5.4");
+  worker = new Worker("crypto-worker.js?v=5.5");
   worker.onmessage = (e) => {
     const { reqId, ok, error, ...rest } = e.data;
     const entry = workerPending.get(reqId);
@@ -137,7 +138,7 @@ function updateTransferHint() {
   const hasActive = activeTransfers.size > 0 || Object.keys(incomingFiles).length > 0;
   transferHint.textContent = hasActive
     ? "Keep this tab open during transfer"
-    : "SHA-256 verified • VP9 (1.5 Mbps cap)";
+    : "Live MB/s + ETA • VP9 (1.5 Mbps cap)";
 }
 
 function escapeHtml(str) {
@@ -156,6 +157,53 @@ function formatBytes(bytes) {
   if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + " KB";
   if (bytes < 1024 * 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(2) + " MB";
   return (bytes / (1024 * 1024 * 1024)).toFixed(2) + " GB";
+}
+
+function formatSpeed(bytesPerSec) {
+  if (!Number.isFinite(bytesPerSec) || bytesPerSec <= 0) return "0.0 MB/s";
+  if (bytesPerSec < 1024 * 1024) return (bytesPerSec / 1024).toFixed(0) + " KB/s";
+  return (bytesPerSec / (1024 * 1024)).toFixed(1) + " MB/s";
+}
+
+function formatEta(seconds) {
+  if (!Number.isFinite(seconds) || seconds < 0) return "ETA --";
+  if (seconds < 60) return `ETA ${Math.ceil(seconds)}s`;
+  const m = Math.floor(seconds / 60);
+  const s = Math.ceil(seconds % 60);
+  return `ETA ${m}m ${s}s`;
+}
+
+function createSpeedTracker(totalBytes, statsEl, force = false) {
+  const startTime = performance.now();
+  let lastTime = startTime;
+  let lastBytes = 0;
+  let emaSpeed = 0;
+  return {
+    update(currentBytes, done = false) {
+      const now = performance.now();
+      const dt = (now - lastTime) / 1000;
+      if (!done && !force && dt * 1000 < SPEED_UPDATE_INTERVAL_MS) return;
+      if (dt > 0) {
+        const inst = (currentBytes - lastBytes) / dt;
+        emaSpeed = emaSpeed === 0 ? inst : emaSpeed * 0.65 + inst * 0.35;
+      }
+      lastTime = now;
+      lastBytes = currentBytes;
+      const pct = totalBytes > 0 ? Math.min(100, Math.round((currentBytes / totalBytes) * 100)) : 0;
+      const remaining = Math.max(0, totalBytes - currentBytes);
+      const eta = emaSpeed > 0 ? remaining / emaSpeed : Infinity;
+      const avg = (now - startTime) > 0 ? currentBytes / ((now - startTime) / 1000) : 0;
+      if (statsEl) {
+        statsEl.textContent = done
+          ? `Avg ${formatSpeed(avg)} • 100%`
+          : `${formatSpeed(emaSpeed)} • ${pct}% • ${formatEta(eta)}`;
+      }
+    },
+    average(total) {
+      const elapsed = (performance.now() - startTime) / 1000;
+      return elapsed > 0 ? total / elapsed : 0;
+    },
+  };
 }
 
 function getDeviceLabel() {
@@ -776,7 +824,7 @@ manualJoinBtn.addEventListener("click", () => {
   }
 });
 
-// Transfers + SHA-256 + Cancel + RAM/Disk Override
+// Transfers + Live Speed/ETA + Cancel + RAM/Disk Override
 async function handleIncomingMessage(msg) {
   if (msg.type === "system") return addSystemNotice(msg.text);
   if (msg.type === "request-roster" && isHost) return syncConnectedPeers();
@@ -816,6 +864,8 @@ async function handleIncomingMessage(msg) {
       cancelled: false,
       card: ui.card,
       fill: ui.fill,
+      stats: ui.stats,
+      speed: createSpeedTracker(msg.size, ui.stats),
       switchBtn: ui.switchBtn,
     };
     incomingFiles[msg.id] = entry;
@@ -849,6 +899,8 @@ async function handleIncomingMessage(msg) {
     if (!entry || entry.cancelled) return;
     delete incomingFiles[msg.id];
     updateTransferHint();
+    entry.speed.update(entry.received, true);
+    const avgSpeed = entry.speed.average(entry.received);
 
     if (entry.received !== msg.size) {
       entry.card.classList.add("error");
@@ -859,7 +911,7 @@ async function handleIncomingMessage(msg) {
     if (entry.mode === "disk" && entry.writer) {
       try {
         await entry.writer.close();
-        finalizeDiskFileCard(entry.card, entry.name, entry.size, "received", msg.sha256);
+        finalizeDiskFileCard(entry.card, entry.name, entry.size, "received", msg.sha256, avgSpeed);
       } catch (err) {
         entry.card.classList.add("error");
         entry.card.innerHTML = `<div class="item-meta"><span>Disk write error</span><span>${escapeHtml(err.message || "close failed")}</span></div><div class="item-text"><strong>${escapeHtml(entry.name)}</strong></div>`;
@@ -874,7 +926,7 @@ async function handleIncomingMessage(msg) {
       const actual = await computeSha256Hex(await blob.arrayBuffer());
       verified = actual === msg.sha256;
     }
-    finalizeFileCard(entry.card, entry.name, entry.mime, entry.size, blob, "received", verified);
+    finalizeFileCard(entry.card, entry.name, entry.mime, entry.size, blob, "received", verified, avgSpeed);
   }
 }
 
@@ -907,6 +959,7 @@ async function handleIncomingBinaryChunk(plainBuffer) {
     entry.chunks.push(new Uint8Array(chunkBytes));
   }
   entry.fill.style.width = Math.min(100, Math.round((entry.received / entry.size) * 100)) + "%";
+  entry.speed.update(entry.received, entry.received >= entry.size);
 }
 
 async function sendTextMessage() {
@@ -960,6 +1013,8 @@ async function sendFiles(files) {
       ui.card.innerHTML = `<div class="item-meta"><span>Cancelled</span><span>${escapeHtml(file.name)}</span></div>`;
     });
 
+    const speed = createSpeedTracker(file.size, ui.stats);
+
     await sendEncryptedJSON({
       type: "file-start",
       id,
@@ -985,22 +1040,23 @@ async function sendFiles(files) {
 
       await sendEncryptedBinaryChunk(id, chunkBuf, targets);
       ui.fill.style.width = Math.min(100, Math.round((offset / file.size) * 100)) + "%";
+      speed.update(offset, offset >= file.size);
     }
 
     activeTransfers.delete(id);
     updateTransferHint();
     if (state.cancelled) continue;
 
-    let sha256 = null;
-    if (file.size <= 250 * 1024 * 1024) {
-      sha256 = await computeSha256Hex(await file.arrayBuffer());
-    }
+    speed.update(file.size, true);
+    const avgSpeed = speed.average(file.size);
 
-    await sendEncryptedJSON({ type: "file-end", id, size: file.size, sha256 });
+    // Skip full-file re-read for SHA-256 on sender to avoid 99% stall & peak RAM spike.
+    // AES-256-GCM already authenticates every single chunk in transit.
+    await sendEncryptedJSON({ type: "file-end", id, size: file.size, sha256: null });
     if (streamToDisk) {
-      finalizeDiskFileCard(ui.card, file.name, file.size, "sent", sha256);
+      finalizeDiskFileCard(ui.card, file.name, file.size, "sent", null, avgSpeed);
     } else {
-      finalizeFileCard(ui.card, file.name, file.type, file.size, file, "sent", null);
+      finalizeFileCard(ui.card, file.name, file.type, file.size, file, "sent", null, avgSpeed);
     }
   }
 }
@@ -1215,6 +1271,7 @@ function addFileProgressCard(id, name, size, direction, mode, onCancel) {
     </div>
     <div class="item-text"><strong>${escapeHtml(name)}</strong></div>
     <div class="progress-bar"><div class="progress-fill"></div></div>
+    <div class="transfer-stats"><span class="speed-text">Calculating speed…</span></div>
     <div class="item-actions">
       ${canSwitch ? '<button class="btn ghost small switch-ram-btn">Use RAM Instead</button>' : ""}
       <button class="btn danger small cancel-btn">Cancel</button>
@@ -1225,14 +1282,16 @@ function addFileProgressCard(id, name, size, direction, mode, onCancel) {
   return {
     card: item,
     fill: item.querySelector(".progress-fill"),
+    stats: item.querySelector(".speed-text"),
     switchBtn: item.querySelector(".switch-ram-btn"),
   };
 }
 
-function finalizeFileCard(card, name, mime, size, blob, direction, verified) {
+function finalizeFileCard(card, name, mime, size, blob, direction, verified, avgSpeedBytesPerSec) {
   const url = trackObjectUrl(URL.createObjectURL(blob));
   const time = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-  const badge = verified === true ? " • SHA-256 OK" : verified === false ? " • SHA-256 MISMATCH" : "";
+  const badge = verified === true ? " • SHA-256 OK" : verified === false ? " • SHA-256 MISMATCH" : " • AES-GCM Auth";
+  const speedBadge = avgSpeedBytesPerSec > 0 ? ` • Avg ${formatSpeed(avgSpeedBytesPerSec)}` : "";
 
   let preview = "";
   if (mime.startsWith("video/")) preview = `<video src="${url}" controls playsinline></video>`;
@@ -1241,7 +1300,7 @@ function finalizeFileCard(card, name, mime, size, blob, direction, verified) {
 
   card.innerHTML = `
     <div class="item-meta">
-      <span>${direction === "sent" ? "Sent" : "Received"} • ${formatBytes(size)} (RAM)${badge}</span>
+      <span>${direction === "sent" ? "Sent" : "Received"} • ${formatBytes(size)} (RAM)${speedBadge}${badge}</span>
       <span>${time}</span>
     </div>
     <div class="item-text"><strong>${escapeHtml(name)}</strong></div>
@@ -1262,15 +1321,16 @@ function finalizeFileCard(card, name, mime, size, blob, direction, verified) {
   }
 }
 
-function finalizeDiskFileCard(card, name, size, direction, sha256) {
+function finalizeDiskFileCard(card, name, size, direction, sha256, avgSpeedBytesPerSec) {
   const time = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  const speedBadge = avgSpeedBytesPerSec > 0 ? ` • Avg ${formatSpeed(avgSpeedBytesPerSec)}` : "";
   card.innerHTML = `
     <div class="item-meta">
-      <span>${direction === "sent" ? "Sent" : "Received"} • ${formatBytes(size)} (Disk)</span>
+      <span>${direction === "sent" ? "Sent" : "Received"} • ${formatBytes(size)} (Disk)${speedBadge}</span>
       <span>${time}</span>
     </div>
     <div class="item-text"><strong>${escapeHtml(name)}</strong></div>
-    <div class="small muted">${sha256 ? `SHA-256: ${sha256.slice(0, 16)}…` : "Streamed directly to/from disk."}</div>
+    <div class="small muted">${sha256 ? `SHA-256: ${sha256.slice(0, 16)}…` : "AES-GCM authenticated • streamed directly to/from disk."}</div>
   `;
 }
 

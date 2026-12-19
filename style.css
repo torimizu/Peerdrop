@@ -92,7 +92,24 @@ body {
   color: var(--muted);
 }
 
-.header-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.header-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-left: auto; }
+
+.scan-qr-hero {
+  padding: 12px 20px;
+  font-size: 0.98rem;
+  font-weight: 700;
+  border-radius: 12px;
+  box-shadow: 0 4px 16px rgba(56, 189, 248, 0.28);
+  white-space: nowrap;
+}
+.scan-qr-hero:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 6px 20px rgba(56, 189, 248, 0.4);
+}
+.scan-qr-hero:active {
+  transform: translateY(0);
+}
+
 .card {
   background: var(--surface);
   border: 1px solid var(--border);
@@ -264,4 +281,12 @@ textarea { width: 100%; resize: vertical; }
 
 .progress-bar { width: 100%; height: 6px; background: var(--border); border-radius: 999px; overflow: hidden; }
 .progress-fill { height: 100%; background: var(--primary); width: 0%; transition: width 0.1s linear; }
+.transfer-stats {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 0.78rem;
+  color: var(--accent-soft);
+  font-variant-numeric: tabular-nums;
+}
 .hidden { display: none !important; }
