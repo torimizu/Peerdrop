@@ -1,12 +1,12 @@
 {
   "name": "PeerDrop \u2014 Secure P2P Sync",
   "short_name": "PeerDrop",
-  "description": "Private, end-to-end encrypted P2P file, clipboard, and video transfer app.",
+  "description": "Private, end-to-end encrypted P2P file, clipboard, and screen-sharing app.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
-  "background_color": "#0f172a",
-  "theme_color": "#0f172a",
+  "background_color": "#070b1a",
+  "theme_color": "#070b1a",
   "icons": [
     {
       "src": "icon-192.png",

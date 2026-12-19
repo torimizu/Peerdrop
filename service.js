@@ -1,11 +1,11 @@
-// PeerDrop v5.3 Service Worker — Network-first for HTML/CSS/JS, stale-while-revalidate for assets
-const CACHE_NAME = "peerdrop-v5.3";
+// PeerDrop v5.4 Service Worker — Network-first for HTML/CSS/JS, stale-while-revalidate for assets
+const CACHE_NAME = "peerdrop-v5.4";
 const CORE_ASSETS = [
   "./",
   "./index.html",
-  "./style.css?v=5.3",
-  "./app.js?v=5.3",
-  "./crypto-worker.js?v=5.3",
+  "./style.css?v=5.4",
+  "./app.js?v=5.4",
+  "./crypto-worker.js?v=5.4",
   "./manifest.json"
 ];
 

@@ -1,4 +1,4 @@
-// PeerDrop v5.3 Web Worker — Off-thread AES-256-GCM (with Room AAD) & SHA-256
+// PeerDrop v5.4 Web Worker — Off-thread AES-256-GCM (with Room AAD) & SHA-256
 let cryptoKey = null;
 let aadBytes = new Uint8Array(0);
 

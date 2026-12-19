@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
-  <title>PeerDrop v5.3 — Secure P2P Sync</title>
-  <link rel="stylesheet" href="style.css?v=5.3" />
+  <title>PeerDrop v5.4 — Secure P2P Sync</title>
+  <link rel="stylesheet" href="style.css?v=5.4" />
   <link rel="apple-touch-icon" sizes="192x192" href="icon-192.png" />
   <link rel="apple-touch-icon" sizes="512x512" href="icon-512.png" />
   <link rel="icon" type="image/png" sizes="192x192" href="icon-192.png" />
@@ -87,7 +87,7 @@
     <section id="clientsCard" class="card clients-card hidden">
       <div class="clients-header">
         <h3>Connected Devices (<span id="clientsCount">1</span>)</h3>
-        <span class="small muted" id="clientsHint">E2E AES-GCM (AAD) • On-Demand Media</span>
+        <span class="small muted" id="clientsHint">E2E AES-GCM (AAD) • VP9 Stream Fan-Out</span>
       </div>
       <div id="clientsList" class="clients-list"></div>
     </section>
@@ -139,10 +139,6 @@
               📎 Send File
               <input type="file" id="fileInput" multiple hidden />
             </label>
-            <label class="btn secondary small file-label" title="Publish selectable cards; others only download what they tap">
-              🎞️ Share List
-              <input type="file" id="manifestFileInput" accept="video/*" multiple hidden />
-            </label>
             <label class="btn secondary small file-label">
               🎬 Stream Live
               <input type="file" id="streamFileInput" accept="video/*" hidden />
@@ -156,7 +152,7 @@
             <input type="checkbox" id="directDiskToggle" checked />
             <span>Auto stream &gt;100 MB to disk (off on iOS unless forced)</span>
           </label>
-          <span class="small muted">SHA-256 • MMS/MSE + RAM Fallback</span>
+          <span class="small muted" id="transferHint">SHA-256 verified • VP9 (1.5 Mbps cap)</span>
         </div>
         <div id="dropZone" class="drop-zone">
           Drop files here to transfer directly over WebRTC
@@ -177,6 +173,6 @@
     </main>
   </div>
 
-  <script src="app.js?v=5.3"></script>
+  <script src="app.js?v=5.4"></script>
 </body>
 </html>
