@@ -209,6 +209,7 @@ textarea { width: 100%; resize: vertical; }
 .item { background: var(--surface-2); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; }
 .item.sent { border-left: 3px solid var(--primary); }
 .item.received { border-left: 3px solid var(--success); }
+.item.manifest { border-left: 3px solid var(--warning); }
 .item.error { border-left: 3px solid var(--danger); }
 .item-meta { display: flex; justify-content: space-between; align-items: center; font-size: 0.78rem; color: var(--muted); gap: 8px; flex-wrap: wrap; }
 .item-text { white-space: pre-wrap; word-break: break-word; font-size: 0.94rem; }

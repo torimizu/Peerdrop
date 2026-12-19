@@ -3,18 +3,15 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
-  <title>PeerDrop v5.2 — Secure P2P Sync</title>
-  <link rel="stylesheet" href="style.css?v=5.2" />
-  <!-- iOS / iPadOS Home Screen Icon -->
+  <title>PeerDrop v5.3 — Secure P2P Sync</title>
+  <link rel="stylesheet" href="style.css?v=5.3" />
   <link rel="apple-touch-icon" sizes="192x192" href="icon-192.png" />
   <link rel="apple-touch-icon" sizes="512x512" href="icon-512.png" />
-  <!-- Standard Web App Icons & Manifest -->
   <link rel="icon" type="image/png" sizes="192x192" href="icon-192.png" />
   <link rel="manifest" href="manifest.json" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="PeerDrop" />
-  <!-- Pinned CDN versions -->
   <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
   <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
@@ -37,7 +34,6 @@
       </div>
     </header>
 
-    <!-- Update Available Toast -->
     <div id="updateBanner" class="banner update-banner hidden">
       <div>
         <strong>Update Available</strong>
@@ -48,7 +44,6 @@
       </div>
     </div>
 
-    <!-- Security / Link Warning Banner -->
     <div id="securityBanner" class="banner warn-banner hidden">
       <div>
         <strong>Room Link Alert</strong>
@@ -59,7 +54,6 @@
       </div>
     </div>
 
-    <!-- Approval Banner (Host only, FIFO queue) -->
     <div id="approvalBanner" class="banner hidden">
       <div>
         <strong>Incoming Connection (<span id="pendingQueueCount">1</span> queued)</strong>
@@ -71,7 +65,6 @@
       </div>
     </div>
 
-    <!-- In-App QR Scanner Modal + Image Fallback -->
     <div id="scannerModal" class="modal-backdrop hidden">
       <div class="modal-card">
         <div class="modal-header">
@@ -91,16 +84,14 @@
       </div>
     </div>
 
-    <!-- Connected Clients Card (visible to all devices; host can click peer pill to kick) -->
     <section id="clientsCard" class="card clients-card hidden">
       <div class="clients-header">
         <h3>Connected Devices (<span id="clientsCount">1</span>)</h3>
-        <span class="small muted" id="clientsHint">E2E AES-GCM (AAD) • VP9 Stream Fan-Out</span>
+        <span class="small muted" id="clientsHint">E2E AES-GCM (AAD) • On-Demand Media</span>
       </div>
       <div id="clientsList" class="clients-list"></div>
     </section>
 
-    <!-- Pairing / Connection Card -->
     <section id="pairCard" class="card pair-card">
       <div class="pair-info">
         <h2>Connect Your Devices</h2>
@@ -125,7 +116,6 @@
       </div>
     </section>
 
-    <!-- Live Video / Screen Stream Viewer -->
     <section id="streamSection" class="card stream-card hidden">
       <div class="stream-header">
         <h3 id="streamTitle">Live Stream</h3>
@@ -135,7 +125,6 @@
       <video id="localVideo" playsinline controls muted class="hidden"></video>
     </section>
 
-    <!-- Main Workspace -->
     <main class="workspace">
       <section class="card composer">
         <textarea
@@ -150,8 +139,12 @@
               📎 Send File
               <input type="file" id="fileInput" multiple hidden />
             </label>
+            <label class="btn secondary small file-label" title="Publish selectable cards; others only download what they tap">
+              🎞️ Share List
+              <input type="file" id="manifestFileInput" accept="video/*" multiple hidden />
+            </label>
             <label class="btn secondary small file-label">
-              🎬 Stream Video
+              🎬 Stream Live
               <input type="file" id="streamFileInput" accept="video/*" hidden />
             </label>
             <button id="shareScreenBtn" class="btn secondary small">🖥️ Share Screen</button>
@@ -163,7 +156,7 @@
             <input type="checkbox" id="directDiskToggle" checked />
             <span>Auto stream &gt;100 MB to disk (off on iOS unless forced)</span>
           </label>
-          <span class="small muted">SHA-256 verified • VP9 (1.5 Mbps cap)</span>
+          <span class="small muted">SHA-256 • MMS/MSE + RAM Fallback</span>
         </div>
         <div id="dropZone" class="drop-zone">
           Drop files here to transfer directly over WebRTC
@@ -184,6 +177,6 @@
     </main>
   </div>
 
-  <script src="app.js?v=5.2"></script>
+  <script src="app.js?v=5.3"></script>
 </body>
 </html>

@@ -1,6 +1,6 @@
 // =========================================
-// PeerDrop v5.2 — Patched Approval Queue, Binary Normalization,
-// Bidirectional Transfers & Multi-Peer VP9 Screen Share
+// PeerDrop v5.3 — Manifest + On-Demand Video Pull,
+// ManagedMediaSource / MSE Live Playback + RAM Blob Fallback
 // =========================================
 
 const CHUNK_SIZE = 128 * 1024;
@@ -14,6 +14,7 @@ const PACKET_JSON = 0;
 const PACKET_CHUNK = 1;
 
 const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent);
+const MediaSourceCtor = window.ManagedMediaSource || window.MediaSource || null;
 
 let peer = null;
 let myPeerId = null;
@@ -40,10 +41,11 @@ const workerPending = new Map();
 const activeObjectUrls = new Set();
 const incomingFiles = {};
 const activeTransfers = new Map();
+const sharedFiles = new Map(); // On-demand manifest files held by sender
 
 function ensureWorker() {
   if (worker) return worker;
-  worker = new Worker("crypto-worker.js?v=5.2");
+  worker = new Worker("crypto-worker.js?v=5.3");
   worker.onmessage = (e) => {
     const { reqId, ok, error, ...rest } = e.data;
     const entry = workerPending.get(reqId);
@@ -105,6 +107,7 @@ const textInput = el("textInput");
 const sendTextBtn = el("sendTextBtn");
 const pasteSendBtn = el("pasteSendBtn");
 const fileInput = el("fileInput");
+const manifestFileInput = el("manifestFileInput");
 const streamFileInput = el("streamFileInput");
 const shareScreenBtn = el("shareScreenBtn");
 const directDiskToggle = el("directDiskToggle");
@@ -167,8 +170,7 @@ function getDeviceIcon(label) {
 }
 
 function isConnAlive(c) {
-  if (!c) return false;
-  if (c._closed) return false;
+  if (!c || c._closed) return false;
   const dcState = c.dataChannel?.readyState;
   if (dcState === "closed" || dcState === "closing") return false;
   return Boolean(c.open || dcState === "open" || dcState === "connecting" || dcState === undefined);
@@ -294,7 +296,7 @@ qrFileInput.addEventListener("change", async (e) => {
   }
 });
 
-// FIFO approval queue — NEVER filter out pre-open connections
+// FIFO approval queue
 function pumpApprovalQueue() {
   pendingQueue = pendingQueue.filter((c) => !c._closed);
   if (!pendingQueue.length) {
@@ -332,7 +334,7 @@ rejectBtn.addEventListener("click", () => {
 
 dismissSecurityBtn.addEventListener("click", () => securityBanner.classList.add("hidden"));
 
-// Real-Time Roster Reconciliation & Heartbeat
+// Roster
 function renderClientsList(roster) {
   clientsList.innerHTML = "";
   clientsCount.textContent = String(roster.length);
@@ -480,7 +482,7 @@ disconnectBtn.addEventListener("click", () => {
   disconnectBtn.classList.add("hidden");
 });
 
-// Binary frame normalization (handles ArrayBuffer, TypedArray, and Blob)
+// Binary frame normalization
 async function normalizeBinaryFrame(rawPacket) {
   if (rawPacket instanceof ArrayBuffer) return rawPacket;
   if (ArrayBuffer.isView(rawPacket)) {
@@ -744,6 +746,143 @@ manualJoinBtn.addEventListener("click", () => {
   }
 });
 
+// =========================================
+// On-Demand Manifest + Live MMS/MSE Playback
+// =========================================
+function createLiveVideoPlayer(container, mime) {
+  if (!MediaSourceCtor) return null;
+  const candidateMime = mime && mime.startsWith("video/webm")
+    ? 'video/webm; codecs="vp9,opus"'
+    : 'video/mp4; codecs="avc1.42E01E,mp4a.40.2"';
+
+  if (typeof MediaSourceCtor.isTypeSupported === "function" && !MediaSourceCtor.isTypeSupported(candidateMime)) {
+    return null;
+  }
+
+  try {
+    const ms = new MediaSourceCtor();
+    const video = document.createElement("video");
+    video.controls = true;
+    video.playsInline = true;
+    if (window.ManagedMediaSource) {
+      video.disableRemotePlayback = true;
+      const source = document.createElement("source");
+      source.type = candidateMime;
+      source.src = trackObjectUrl(URL.createObjectURL(ms));
+      video.appendChild(source);
+    } else {
+      video.src = trackObjectUrl(URL.createObjectURL(ms));
+    }
+
+    const queue = [];
+    let sb = null;
+    let ended = false;
+    let failed = false;
+
+    const flush = () => {
+      if (!sb || sb.updating || failed) return;
+      if (queue.length > 0) {
+        try {
+          sb.appendBuffer(queue.shift());
+        } catch (err) {
+          failed = true;
+          console.warn("Live appendBuffer failed, falling back to RAM Blob:", err);
+        }
+      } else if (ended && ms.readyState === "open") {
+        try { ms.endOfStream(); } catch {}
+      }
+    };
+
+    ms.addEventListener("sourceopen", () => {
+      try {
+        sb = ms.addSourceBuffer(candidateMime);
+        sb.addEventListener("updateend", flush);
+        flush();
+      } catch (err) {
+        failed = true;
+        console.warn("SourceBuffer init failed:", err);
+      }
+    });
+
+    container.innerHTML = "";
+    container.appendChild(video);
+
+    return {
+      video,
+      append(chunkUint8) {
+        if (failed) return false;
+        queue.push(chunkUint8.slice(0).buffer);
+        flush();
+        return !failed;
+      },
+      finish() {
+        ended = true;
+        flush();
+      },
+      destroy() {
+        ended = true;
+        queue.length = 0;
+        if (video.src) releaseObjectUrl(video.src);
+        const s = video.querySelector("source");
+        if (s?.src) releaseObjectUrl(s.src);
+        container.innerHTML = "";
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function publishManifest(files) {
+  const activeConns = isHost ? hostConns.filter(isConnReadyToSend) : (isConnReadyToSend(conn) ? [conn] : []);
+  if (!activeConns.length) {
+    alert("Connect a device first before sharing a video list.");
+    return;
+  }
+  const items = [];
+  for (const file of files) {
+    const id = "m-" + Math.random().toString(36).slice(2, 9);
+    sharedFiles.set(id, file);
+    items.push({ id, name: file.name, size: file.size, mime: file.type || "video/mp4" });
+  }
+  await sendEncryptedJSON({ type: "media-manifest", senderId: myPeerId, senderName: getDeviceLabel(), items });
+  items.forEach((it) => addManifestCard(it, getDeviceLabel(), true));
+}
+
+manifestFileInput.addEventListener("change", (e) => {
+  if (e.target.files.length) publishManifest(e.target.files);
+  e.target.value = "";
+});
+
+function addManifestCard(item, senderName, isSender) {
+  hideEmpty();
+  const card = document.createElement("div");
+  card.className = "item manifest";
+  card.dataset.manifestId = item.id;
+  const time = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  card.innerHTML = `
+    <div class="item-meta">
+      <span>${isSender ? "Shared (On-Demand)" : `Available from ${escapeHtml(senderName)}`} • ${formatBytes(item.size)}</span>
+      <span>${time}</span>
+    </div>
+    <div class="item-text"><strong>🎞️ ${escapeHtml(item.name)}</strong></div>
+    <div class="item-actions">
+      ${isSender
+        ? '<span class="small muted">Waiting for a viewer to request</span>'
+        : '<button class="btn primary small watch-btn">Watch / Load</button><button class="btn ghost small ignore-btn">Dismiss</button>'}
+    </div>
+  `;
+  if (!isSender) {
+    card.querySelector(".watch-btn").addEventListener("click", async (e) => {
+      e.target.disabled = true;
+      e.target.textContent = "Requesting...";
+      await sendEncryptedJSON({ type: "file-request", id: item.id, requesterId: myPeerId });
+    });
+    card.querySelector(".ignore-btn").addEventListener("click", () => card.remove());
+  }
+  feed.prepend(card);
+}
+
 // Transfers + SHA-256 + Cancel + RAM/Disk Override
 async function handleIncomingMessage(msg) {
   if (msg.type === "system") return addSystemNotice(msg.text);
@@ -751,10 +890,23 @@ async function handleIncomingMessage(msg) {
   if (msg.type === "clients-update") return renderClientsList(msg.clients || []);
   if (msg.type === "text") return addTextCard(msg.text, "received");
 
+  if (msg.type === "media-manifest") {
+    (msg.items || []).forEach((it) => addManifestCard(it, msg.senderName || "Peer", false));
+    return;
+  }
+
+  if (msg.type === "file-request") {
+    const file = sharedFiles.get(msg.id);
+    if (!file) return;
+    await sendFiles([file], { transferId: msg.id, targetPeerId: msg.requesterId, liveStream: true });
+    return;
+  }
+
   if (msg.type === "file-cancel") {
     const entry = incomingFiles[msg.id];
     if (entry) {
       entry.cancelled = true;
+      entry.livePlayer?.destroy?.();
       try { await entry.writer?.abort?.(); } catch {}
       entry.chunks = [];
       entry.card.classList.add("error");
@@ -765,11 +917,18 @@ async function handleIncomingMessage(msg) {
   }
 
   if (msg.type === "file-start") {
+    // Only process targeted on-demand pulls if addressed to us (or broadcast)
+    if (msg.targetPeerId && msg.targetPeerId !== myPeerId) return;
+
     const canStreamDisk = typeof window.streamSaver !== "undefined" && !isIOS;
     const useDisk = Boolean(msg.streamToDisk) && canStreamDisk;
     const ui = addFileProgressCard(msg.id, msg.name, msg.size, "received", useDisk ? "disk" : "ram", (id) => {
       cancelIncomingFile(id);
     });
+
+    const livePlayer = (msg.liveStream && !useDisk && (msg.mime || "").startsWith("video/"))
+      ? createLiveVideoPlayer(ui.liveWrap, msg.mime)
+      : null;
 
     const entry = {
       id: msg.id,
@@ -778,6 +937,7 @@ async function handleIncomingMessage(msg) {
       mime: msg.mime || "application/octet-stream",
       size: msg.size,
       writer: null,
+      livePlayer,
       chunks: [],
       received: 0,
       cancelled: false,
@@ -815,6 +975,8 @@ async function handleIncomingMessage(msg) {
     if (!entry || entry.cancelled) return;
     delete incomingFiles[msg.id];
 
+    if (entry.livePlayer) entry.livePlayer.finish();
+
     if (entry.received !== msg.size) {
       entry.card.classList.add("error");
       entry.card.innerHTML = `<div class="item-meta"><span>Size mismatch</span><span>${formatBytes(entry.received)} / ${formatBytes(msg.size)}</span></div><div class="item-text"><strong>${escapeHtml(entry.name)}</strong></div>`;
@@ -839,7 +1001,7 @@ async function handleIncomingMessage(msg) {
       const actual = await computeSha256Hex(await blob.arrayBuffer());
       verified = actual === msg.sha256;
     }
-    finalizeFileCard(entry.card, entry.name, entry.mime, entry.size, blob, "received", verified);
+    finalizeFileCard(entry.card, entry.name, entry.mime, entry.size, blob, "received", verified, entry.livePlayer);
   }
 }
 
@@ -847,6 +1009,7 @@ async function cancelIncomingFile(id) {
   const entry = incomingFiles[id];
   if (!entry) return;
   entry.cancelled = true;
+  entry.livePlayer?.destroy?.();
   try { await entry.writer?.abort?.(); } catch {}
   entry.chunks = [];
   delete incomingFiles[id];
@@ -869,6 +1032,9 @@ async function handleIncomingBinaryChunk(plainBuffer) {
     await entry.writer.write(chunkBytes);
   } else {
     entry.chunks.push(new Uint8Array(chunkBytes));
+    if (entry.livePlayer) {
+      entry.livePlayer.append(chunkBytes);
+    }
   }
   entry.fill.style.width = Math.min(100, Math.round((entry.received / entry.size) * 100)) + "%";
 }
@@ -902,16 +1068,19 @@ pasteSendBtn.addEventListener("click", async () => {
   }
 });
 
-async function sendFiles(files) {
+async function sendFiles(files, opts = {}) {
   for (const file of files) {
-    const activeConns = isHost ? hostConns.filter(isConnReadyToSend) : (isConnReadyToSend(conn) ? [conn] : []);
+    let activeConns = isHost ? hostConns.filter(isConnReadyToSend) : (isConnReadyToSend(conn) ? [conn] : []);
+    if (isHost && opts.targetPeerId) {
+      activeConns = activeConns.filter((c) => c.peer === opts.targetPeerId);
+    }
     if (!activeConns.length) {
       alert("Connect a device first before sending files.");
       return;
     }
 
-    const streamToDisk = directDiskToggle.checked && file.size > LARGE_FILE_THRESHOLD && !isIOS;
-    const id = "f-" + Math.random().toString(36).slice(2, 9);
+    const streamToDisk = !opts.liveStream && directDiskToggle.checked && file.size > LARGE_FILE_THRESHOLD && !isIOS;
+    const id = opts.transferId || ("f-" + Math.random().toString(36).slice(2, 9));
     const state = { cancelled: false };
     activeTransfers.set(id, state);
 
@@ -930,13 +1099,16 @@ async function sendFiles(files) {
       mime: file.type,
       size: file.size,
       streamToDisk,
+      liveStream: Boolean(opts.liveStream),
+      targetPeerId: opts.targetPeerId || null,
     });
 
     let offset = 0;
     let nextChunkPromise = offset < file.size ? file.slice(0, CHUNK_SIZE).arrayBuffer() : null;
 
     while (offset < file.size && !state.cancelled) {
-      const targets = isHost ? hostConns.filter(isConnReadyToSend) : (isConnReadyToSend(conn) ? [conn] : []);
+      let targets = isHost ? hostConns.filter(isConnReadyToSend) : (isConnReadyToSend(conn) ? [conn] : []);
+      if (isHost && opts.targetPeerId) targets = targets.filter((c) => c.peer === opts.targetPeerId);
       if (!targets.length) break;
       await Promise.all(targets.map((c) => waitForBuffer(c)));
 
@@ -962,7 +1134,7 @@ async function sendFiles(files) {
     if (streamToDisk) {
       finalizeDiskFileCard(ui.card, file.name, file.size, "sent", sha256);
     } else {
-      finalizeFileCard(ui.card, file.name, file.type, file.size, file, "sent", null);
+      finalizeFileCard(ui.card, file.name, file.type, file.size, file, "sent", null, null);
     }
   }
 }
@@ -1176,6 +1348,7 @@ function addFileProgressCard(id, name, size, direction, mode, onCancel) {
       <span>${formatBytes(size)}</span>
     </div>
     <div class="item-text"><strong>${escapeHtml(name)}</strong></div>
+    <div class="live-wrap"></div>
     <div class="progress-bar"><div class="progress-fill"></div></div>
     <div class="item-actions">
       ${canSwitch ? '<button class="btn ghost small switch-ram-btn">Use RAM Instead</button>' : ""}
@@ -1188,10 +1361,30 @@ function addFileProgressCard(id, name, size, direction, mode, onCancel) {
     card: item,
     fill: item.querySelector(".progress-fill"),
     switchBtn: item.querySelector(".switch-ram-btn"),
+    liveWrap: item.querySelector(".live-wrap"),
   };
 }
 
-function finalizeFileCard(card, name, mime, size, blob, direction, verified) {
+function finalizeFileCard(card, name, mime, size, blob, direction, verified, livePlayer) {
+  if (livePlayer) {
+    // Keep live video playing seamlessly, just add Download & Release RAM buttons
+    const url = trackObjectUrl(URL.createObjectURL(blob));
+    const time = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    const badge = verified === true ? " • SHA-256 OK" : verified === false ? " • SHA-256 MISMATCH" : "";
+    const meta = card.querySelector(".item-meta");
+    if (meta) meta.innerHTML = `<span>${direction === "sent" ? "Sent" : "Received"} • ${formatBytes(size)} (RAM Live)${badge}</span><span>${time}</span>`;
+    const actions = card.querySelector(".item-actions");
+    if (actions) {
+      actions.innerHTML = `<a class="btn primary small" href="${url}" download="${escapeHtml(name)}">Download</a><button class="btn ghost small unload-btn">Release RAM</button>`;
+      actions.querySelector(".unload-btn").addEventListener("click", () => {
+        livePlayer.destroy();
+        releaseObjectUrl(url);
+        actions.querySelector(".unload-btn")?.remove();
+      });
+    }
+    return;
+  }
+
   const url = trackObjectUrl(URL.createObjectURL(blob));
   const time = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   const badge = verified === true ? " • SHA-256 OK" : verified === false ? " • SHA-256 MISMATCH" : "";
@@ -1238,6 +1431,7 @@ function finalizeDiskFileCard(card, name, size, direction, sha256) {
 
 clearFeedBtn.addEventListener("click", () => {
   releaseAllObjectUrls();
+  sharedFiles.clear();
   feed.innerHTML = "";
   feed.appendChild(emptyState);
   emptyState.classList.remove("hidden");
